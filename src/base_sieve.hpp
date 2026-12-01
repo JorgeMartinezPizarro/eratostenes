@@ -107,7 +107,7 @@ constexpr uint64_t BASE_SIEVE_WINDOW_K = 32 * 1024 * 8;
 // The base primes up to limit, sieved into the wheel bitmap itself, one
 // 32 KiB window at a time: the pre-sieve fill marks the multiples of 7..163
 // (and leaves those primes themselves alone, see Presieve::self_k), then the
-// small tier's kernel (erat_small.hpp::cross_off_class) crosses off every
+// checked mod-30 kernel (erat_small.hpp::cross_off_class) crosses off every
 // prime from 167 to isqrt(limit) (at most 65,536 for any 64-bit N) from its
 // square up, and each word goes into the bitmap inverted (set bit = prime).
 // The windows are split into up to `threads` contiguous parts of whole words,

@@ -358,6 +358,7 @@ expect_reject "unknown option"           1000 --bogus
 expect_reject "unknown --tune key"       1000 --tune foo=1
 expect_reject "--tune sparse=2/1"        1000 --tune sparse=2/1
 expect_reject "--tune sparse=0"          1000 --tune sparse=0
+expect_reject "--tune small=2/1"         1000 --tune small=2/1
 expect_reject "--zstd-level abc"         1000 --zstd-level abc
 expect_reject "--zstd-level 99"          1000 --zstd-level 99
 expect_reject "-o without .db"           1000 -o "$WORKDIR/primes.txt"
@@ -434,12 +435,13 @@ expect_log "whole L2: 1.5 MiB segment"        "segment=47185920," 1000000000000 
 expect_log "whole-segment med64, 256 KiB L2"  "med64 cutoff: the whole segment \(L2 of 256 KiB or less\)" $T13 --l1-bytes 32768 --l2-bytes 262144
 expect_log "whole-segment med64: population"  "med64, 0 medium" $T13 --l1-bytes 32768 --l2-bytes 262144
 expect_log "med64 1/6 on a 512 KiB L2"        "^Starting.*[1-9][0-9]* medium" $T13 --l1-bytes 32768 --l2-bytes 524288
-# small = 1/2 of the sub-block on a 256 KiB L2 (tuning.hpp's small-L2 rule): 990 primes below 8K
-# instead of 526 below 4K with the 16 KiB sub-block of --l1-bytes 32768; --tune small overrides.
-expect_log "small 1/2 on a 256 KiB L2"        "small cutoff: 1/2 of the sub-block \(L2 of 256 KiB or less\)" $T13 --l1-bytes 32768 --l2-bytes 262144
-expect_log "small 1/2: population"            "^Starting.* 990 small base primes" $T13 --l1-bytes 32768 --l2-bytes 262144
-expect_log "small 1/4 on a 512 KiB L2"        "^Starting.* 526 small base primes" $T13 --l1-bytes 32768 --l2-bytes 524288
-expect_log "--tune small overrides the rule"  "^Starting.* 526 small base primes" $T13 --l1-bytes 32768 --l2-bytes 262144 --tune small=1/4
+# small = the whole sub-block (tuning.hpp): the 16 KiB sub-block of --l1-bytes 32768 --tune
+# subblock=1/2 takes the 1,862 primes from 167 to 16,384, --tune small=1/4 the 526 below 4K; one
+# thread per core makes the sub-block the whole 32 KiB L1d, 3,474 primes.
+expect_log "small: the whole sub-block"       "^Starting.* 1862 small base primes" $T13 --l1-bytes 32768 --l2-bytes 524288 --tune subblock=1/2
+expect_log "--tune small takes a/b of it"     "^Starting.* 526 small base primes" $T13 --l1-bytes 32768 --l2-bytes 524288 --tune subblock=1/2 --tune small=1/4
+expect_log "--tune small: logged"             "small cutoff: 1/4 of the sub-block \(--tune small\)" $T13 --l1-bytes 32768 --l2-bytes 524288 --tune small=1/4
+expect_log "small: the whole L1d, one per core" "^Starting.* 3474 small base primes" $T13 --l1-bytes 32768 --l2-bytes 524288
 
 # The L3 gate (tuning.hpp): 1/4 from 4 MiB of L3 per active thread, also
 # below the sparse regime when an octave of base primes lands in the sparse

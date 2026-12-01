@@ -118,6 +118,9 @@ What is in the code today, by the day it went in:
   at the top: stays; the dev PC has [no burst regime](#two-power-regimes-on-every-machine-burst-and-sustained-open-2026-10-04);
   [cycles per hit against primesieve 12.18](#cycles-per-hit-against-primesieve-1218-on-the-dev-pc-and-where-med64-gets-dearer-up-top-measured-2026-11-24):
   the advantage at one thread is the hits, med64 costs more up top only at 12 threads.
+- **2026-12-01**: the small tier [by whole mod-30 turns](#small-tier-by-whole-mod-30-turns-the-spill-in-the-next-sub-block-the-cutoff-up-to-the-whole-sub-block-kept-2026-12-01),
+  its last turn spilling into the next sub-block, cut at the whole sub-block (primesieve 13.0's overflow
+  area): -8..-18% at 1e11-1e13 and -5..-8% at the 1e15 tails on five machines (server -11..-16% wall).
 
 ## Contents
 
@@ -601,17 +604,17 @@ machines unchanged: the 256 KiB-L2 cores keep 1/2, the rest 1/4. Not covered: an
 CPU (N100: one L1d size, nothing to tell it apart by cache); the 2x threshold sits between the
 two hybrids measured (4x on, 1.33x off).
 
-### Small tier by whole mod-30 turns, the spill in the next sub-block: the cutoff up to the whole sub-block (`ERA_S30A`, measured, not adopted yet, 2026-12-01)
+### Small tier by whole mod-30 turns, the spill in the next sub-block: the cutoff up to the whole sub-block (kept, 2026-12-01)
 
 primesieve 13.0's change ([entry](#primesieve-130-master-28aadb24-unreleased-aligned-wheel-turns-and-an-overflow-area-on-the-fleet-measured-2026-12-01))
-in our small tier. Every small prime sits at the start of a turn of the mod-30 wheel (its phase-0 hit, the
+in our small tier (first as the `ERA_S30A` variant, a400545). Every small prime sits at the start of a turn of the mod-30 wheel (its phase-0 hit, the
 cycle base of `cross_off`); `erat::cross_off_turns` crosses off its 8 hits per turn with one bounds check,
 no entry switch and no exit chain, and the last turn's hits past the sub-block land in the next one, which
 is filled (pre-sieve) before the current one is crossed off. The last sub-block spills past the segment
 into an area of one sub-block that the next segment ORs into its first sub-block after filling it. A new
 prime waits until the sub-block of its first hit is filled, crosses off the rest of that turn and joins
-its class list. Small primes must be at most the sub-block, and the segment at least the sub-block (a
-narrower `-s` keeps the checked tier). Counts equal to the current code at 72 cases x 3 cutoffs (to the
+its class list. Small primes must be at most the sub-block and the segment (the variant kept the checked
+tier for a segment narrower than the sub-block; the default caps the cutoff at the segment). Counts equal to the current code at 72 cases x 3 cutoffs (to the
 64-bit ceiling, `--start`, `-s 70000`, 1-12 threads); `make test` passes; off, the build is the current
 one instruction for instruction.
 
@@ -632,6 +635,9 @@ cutoff is a/b of the half-L1d sub-block (`--tune small`, 1/4 by default):
   at 1/1 costs 4-13% on the dev PC and moves -3.8..+3.5% on the Macs: the per-call entry and exit are what kept
   the cutoff at 1/4 ([entry](#small-cutoff-re-swept-with-the-cheaper-small-tier-the-whole-sub-block-on-e-core-majority-runs-kept-2026-11-16)).
   Aligned, the higher the cutoff the better.
+- The i5-13500 (20 threads, a400545, `make benchmark-ab`, last 1e11 below N, 3 pairs, wall), 1/1 against
+  the current code: 1e12 -16.0%, 1e13 -14.6%, 1e15 -10.8%, every run below every current one (2687 small
+  primes against 763, sub-block 24 KiB).
 - The 1235U at 12 threads already runs 1/1 (the E-core rule), so its default and 1/1 tie there and 1/2
   loses.
 - With one thread per core the sub-block is the whole L1d: cutting at the whole sub-block (2/1 of the
@@ -640,6 +646,10 @@ cutoff is a/b of the half-L1d sub-block (`--tune small`, 1/4 by default):
   sub-block under SMT holds.
 - Against 13.0 at 1e11 on one thread: 1.16-1.17x in cycles on the dev PC and the 4770HQ (was 1.29-1.32x),
   1.05x on the 620M, 1.08x wall on the 1235U; at the 1e15 tail on one thread 0.90-0.97x on all four.
+
+Kept as the only small tier, cut at the whole sub-block (the whole L1d with one thread per core) and
+at most the segment; `--tune small=a/b` takes a/b of it. It replaces the 1/4 cutoff, the small-L2 rule
+(1/2) and the E-core rule (1/1). The checked kernel (`cross_off`) stays for the base-prime sieve.
 
 The same in med64 (`ERA_M64A`, tried, removed): med64 primes up to half the segment by whole mod-30 turns
 with the spill after the segment, merged after the fills. Instructions -10..-20%, cycles +0.7..+8% on
@@ -1522,7 +1532,7 @@ Dev PC, `perf record -e cycles:u`, by tier:
   1235U don't lose there (0.97, 0.99). Kim's protocol is one thread at 1e11 and 1e10, which doesn't
   reach it.
 - Tried in med64 (loses) and in the small tier (wins 5-18%, the cutoff up to the whole sub-block):
-  [entry](#small-tier-by-whole-mod-30-turns-the-spill-in-the-next-sub-block-the-cutoff-up-to-the-whole-sub-block-era_s30a-measured-not-adopted-yet-2026-12-01).
+  [entry](#small-tier-by-whole-mod-30-turns-the-spill-in-the-next-sub-block-the-cutoff-up-to-the-whole-sub-block-kept-2026-12-01).
 
 ## Segment and sub-block sizing
 
@@ -2218,7 +2228,7 @@ Where the time still goes, and what nothing measured so far has fixed:
 - **One thread at 1e11 against primesieve 13.0**: 1.14-1.32x on the fleet (13.0 is 0.76-0.92x of
   12.18 there); with all threads we stay at 0.71-0.92x. 13.0 crosses off whole mod-30 wheel turns
   with an overflow area; the same in our small tier (`ERA_S30A`) takes it to 1.05-1.17x
-  ([entry](#small-tier-by-whole-mod-30-turns-the-spill-in-the-next-sub-block-the-cutoff-up-to-the-whole-sub-block-era_s30a-measured-not-adopted-yet-2026-12-01)).
+  ([entry](#small-tier-by-whole-mod-30-turns-the-spill-in-the-next-sub-block-the-cutoff-up-to-the-whole-sub-block-kept-2026-12-01)).
 - **med64 is 50-64% of the cycles at 1e13-1e14 on every machine**, bound by
   L1 misses, with no lever found
   ([i5-3470 profile](#i5-3470-profile-at-1e12-the-med64-tier-over-the-whole-l2-segment-is-59-of-the-cycles-open-2026-10-04)).

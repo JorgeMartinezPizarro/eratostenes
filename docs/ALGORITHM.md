@@ -166,33 +166,33 @@ one extra tier -- med64 -- of this project's own). Per segment they run in this
 order: small (with the presieve fill, sub-block by sub-block), med64, medium,
 sparse, then extraction.
 
-- **Small** (`p < small_limit`): the segment is processed one **sub-block** (half
+- **Small** (`p <= small_limit`): the segment is processed one **sub-block** (half
   the L1d) at a time -- presieve fill, then every small prime crossed off inside
   that sub-block -- so the marks land in L1 instead of sweeping the whole
-  (L2-sized) segment. The loop (`erat_small.hpp::cross_off<PR>`) is **unrolled**
-  8 hits per cycle over the mod-30 byte layout: for a prime `p = 30*qp + R[PR]`,
-  one multiplier cycle covers exactly `p` bytes and its 8 hits sit at fixed
-  offsets `qp*(R[j]-1) + C[PR][j]` with fixed bit masks `M[PR][j]`, all
-  compile-time constants once the residue class `PR` is a template parameter.
-  Three base pointers moving by `p` per cycle (the cycle base, +6qp, +10qp) and two
-  fixed indices (6qp, 12qp) reach all 8 hits as base + index + constant, so each
-  hit is one `or byte [base+index+c], mask`, plus three adds and a compare per
-  cycle. When the rest of the pending cycle lies before `end` (the usual case) a
-  switch enters that unrolled loop itself at the pending hit's phase (Duff's
-  device); otherwise a checked chain returns within the cycle, and a checked
-  chain leaves the loop at `end`. Each prime's state keeps the base of its
-  pending cycle rather than the hit's byte, so neither entry nor exit looks an
-  offset up by phase, and the kernel is inlined into the loop over a class's
-  primes: most small primes cross a sub-block in a few cycles, so the per-prime
-  entry and exit are a large share of the tier's instructions. One list per residue class (`small_[8]`) keeps `PR` a
-  template parameter instead of a per-prime branch. Pending cycles are rebased
-  once, at the segment's last sub-block.
+  (L2-sized) segment. For a prime `p = 30*qp + R[PR]` one turn of the mod-30
+  wheel covers exactly `p` bytes and its 8 hits sit at fixed offsets
+  `qp*(R[j]-1) + C[PR][j]` with fixed bit masks `M[PR][j]`, all compile-time
+  constants once the residue class `PR` is a template parameter. Every prime
+  is kept **aligned** to the start of a turn (its state is the base of its next
+  turn, the phase-0 hit), so the loop (`erat_small.hpp::cross_off_turns<PR>`)
+  crosses off whole turns: three base pointers moving by `p` (the base, +6qp,
+  +10qp) and two fixed indices (6qp, 12qp) reach all 8 hits as base + index +
+  constant, one `or byte [base+index+c], mask` each, plus three adds and one
+  compare per turn -- no entry switch and no exit check. The last turn may
+  write up to `p` bytes past the sub-block's end: the next sub-block is filled
+  before the current one is crossed off, so those marks land in it, and the
+  last sub-block's land in a spill area after the segment that the next
+  segment ORs into its first sub-block right after filling it (primesieve
+  13.0's overflow area). A new prime waits until the sub-block of its first
+  hit is filled, crosses off the rest of that turn and joins its class list.
+  One list per residue class (`small_[8]`) keeps `PR` a template parameter
+  instead of a per-prime branch. Turn bases are rebased once, at the segment's
+  last sub-block.
 - **med64** (`small_limit <= p < med64_limit`): byte marking over the whole
   segment in one pass (these primes have too few hits per sub-block to amortize
   a call per sub-block), with primesieve EratMedium's loop shape
   (`cross_off_checked210<PR>`): one running index and one bounds check per hit,
-  so each call leaves at a single loop exit instead of the small tier's
-  unrolled-cycle exit plus tail exit. It steps on the mod-210 multiplier wheel
+  so each call leaves at a single loop exit. It steps on the mod-210 multiplier wheel
   (§2): the step from phase w to w+1 is `qp*dm + corr` with dm in {2,4,6,8,10},
   so five multiples of `qp` in registers plus per-case compile-time constants
   cover all 48 phases, with no per-call table. Primes are kept in 384 lists keyed
@@ -249,14 +249,12 @@ Finally, **extraction**: invert each word (bit = 0 means prime) and either
 its set bits with `ctz` and turns each into a wheel-index gap), or to the text sink
 of `--print` (which turns each into a decimal line).
 
-The two cutoffs are tuned jointly (the lower bound of med64 *is* `small_limit`):
-`small_limit = sub-block / 4` (L1d/8: 6144 on a 48 KiB L1d) and `med64_limit =
-seg_k_width / 6`; on a core with an L2 of 256 KiB or less, `sub-block / 2` and the
-whole segment. On a hybrid whose E-cores (the CPUs with the smaller L1d) carry the
-run -- at least twice as many as big cores, and more than half the threads on them --
-`small_limit` is the whole sub-block: Gracemont pays more for med64's L1 misses than
-for small-tier calls, the big cores the other way round. All are overridable via
-`--tune small=a/b` and `--tune med64=a/b`
+`small_limit` is the whole sub-block (half the L1d, all of it with one thread
+per core; at most the segment): with no per-prime entry or exit, a prime costs the
+small tier the same per hit up to the sub-block, and the spill of its last turn
+needs `p` at most the sub-block. `med64_limit = seg_k_width / 6`; on a core with an
+L2 of 256 KiB or less, the whole segment. Both are overridable via
+`--tune small=a/b` (a/b of the sub-block, at most 1) and `--tune med64=a/b`
 for sweeps without recompiling; `--tune med64=0` disables med64, giving the
 three-tier layout back. See [RESEARCH.md](RESEARCH.md) for the sweeps.
 
@@ -329,8 +327,7 @@ overrides for when detection can't be trusted) rather than a fixed guess:
   is keeping its marks inside L1, and the other half is the hyperthread sibling's
   share. When no more threads run than physical cores with the largest L1d
   (VMs without SMT, `-t` below the core count), each thread has the L1d to
-  itself and the sub-block takes all of it; the small/med64 cutoff stays at the
-  half-L1d value either way. `--tune subblock=a/b` sets it to a/b of the L1d for
+  itself and the sub-block takes all of it, and the small/med64 cutoff with it. `--tune subblock=a/b` sets it to a/b of the L1d for
   sweeps.
 
 On a hybrid CPU (P-cores and E-cores with different caches) both are still

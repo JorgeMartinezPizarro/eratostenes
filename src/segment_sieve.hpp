@@ -33,16 +33,6 @@ constexpr uint64_t MAX_SEG_K_WIDTH = uint64_t{1} << 27;
 static_assert(MAX_SEG_K_WIDTH / WHEEL_MOD < erat::QP_LIMIT && MAX_SEG_K_WIDTH < (uint64_t{1} << 30));
 static_assert(MAX_SEG_K_WIDTH / 8 + MAX_SEG_K_WIDTH / WHEEL_MOD * 10 + 16 < erat::MEDIUM_POS_LIMIT);
 
-// ERA_S30A (experimental, off): the small tier by whole mod-30 turns
-// (erat::cross_turns_class), each prime aligned to its turn; the next
-// sub-block is filled before the current one is crossed off, so a turn's
-// spill lands in it, and the last sub-block's spill in an area after the
-// segment that the next segment ORs in after filling its first sub-block.
-// Small primes must be at most the sub-block (--tune small=1/1 at most).
-#ifndef ERA_S30A
-#define ERA_S30A 0
-#endif
-
 class SegmentSieve {
 public:
     // seg_k_width: wheel-index width of a full segment (the last one of a
@@ -51,7 +41,9 @@ public:
     // bucket ring so no sparse prime's step can wrap around it.
     // presieve: the shared pre-sieve pattern (presieve.hpp) each segment is
     // filled with instead of zeroed; its primes are excluded from the tiers.
-    // sub_block_bytes: the L1-sized slice the small tier is crossed off in.
+    // sub_block_bytes: the L1-sized slice the small tier is crossed off in;
+    // every small prime is at most it and at most the segment (tuning.hpp),
+    // so a turn's spill reaches no further than the next sub-block or segment.
     // has_sparse: this run has sparse primes, so the segment must be a power
     // of 2 in bytes (SparseTier checks).
     SegmentSieve(uint64_t seg_k_width, uint64_t base_prime_max, const Presieve& presieve,
@@ -62,16 +54,11 @@ public:
           medium_nta_(medium_nta),
           presieve_(presieve),
           sparse_(seg_k_width / 8, base_prime_max, has_sparse, huge_arenas) {
-#if ERA_S30A
-        // A small prime is at most the sub-block, so is a turn's spill; it
-        // must fit in the next segment too (a segment narrower than the
-        // sub-block, -s, keeps the checked small tier).
-        s30a_ = seg_k_width / 8 >= sub_block_bytes;
-        if (s30a_) {
-            ovf_bytes_ = (sub_block_bytes + 63) / 64 * 64;
-            words_.resize(words_.size() + ovf_bytes_ / 8, 0);
-        }
-#endif
+        // The spill area after the segment: one sub-block, the farthest a
+        // small prime's last turn reaches.
+        small_max_ = std::min(sub_block_bytes, seg_k_width / 8);
+        spill_bytes_ = (sub_block_bytes + 63) / 64 * 64;
+        words_.resize(words_.size() + spill_bytes_ / 8, 0);
     }
 
     // Wheel indices below k are marked composite before extraction (the
@@ -97,10 +84,8 @@ public:
         for (auto& v : m64_nxt_) v.clear();
         for (auto& v : medium_dyn_) v.clear();
         for (auto& v : medium_qd_) v.clear();
-#if ERA_S30A
         small_new_.clear();
         prev_bytes_ = 0;
-#endif
         sparse_.begin_chunk();
     }
 
@@ -132,20 +117,17 @@ public:
             for (auto& v : m64_nxt_) v.reserve(per_list);
             med64_reserved_ = true;
         }
-#if ERA_S30A
-        // New small primes wait in small_new_ until the sub-block of their
-        // first hit is filled (sieve_small_aligned).
-        if (s30a_) while (next_small_idx_ < small_primes.size()) {
+        // A new small prime waits in small_new_ (its first hit's cycle base
+        // and phase, erat::small_state) until the sub-block of that hit is
+        // filled (sieve_small).
+        while (next_small_idx_ < small_primes.size()) {
             const uint64_t p = small_primes[next_small_idx_];
             if (p * p >= high_n) break;
-            if (p > sub_block_bytes_)
-                throw std::runtime_error("SegmentSieve: ERA_S30A needs small primes <= the sub-block (--tune small)");
+            if (p > small_max_)
+                throw std::logic_error("SegmentSieve: a small prime above the sub-block or the segment");
             small_new_.push_back(erat::small_state(p, std::max(p * p, low_n), k_low));
             ++next_small_idx_;
         }
-        else
-#endif
-        activate_dense(small_primes, next_small_idx_, small_, high_n, low_n, k_low);
         activate_med64(med64_primes, next_med64_idx_, m64_cur_.data(), high_n, low_n, k_low);
         activate_medium(medium_primes, next_medium_idx_, medium_dyn_, medium_qd_, medium_qp_base_, medium_qp_last_,
                         high_n, low_n, k_low);
@@ -167,30 +149,10 @@ public:
 
         activate(k_low, k_high, small_primes, med64_primes, medium_primes, sparse_primes);
 
-        // Small tier, one L1-sized sub-block at a time: presieve fill,
-        // then every small prime crossed off inside that sub-block while
-        // it's still L1-resident, instead of each prime sweeping the whole
-        // (L2-sized) segment. Pending hits stay relative to the segment's
-        // first byte until the last sub-block rebases them.
+        // Presieve fill and the small tier, one L1-sized sub-block at a time
+        // (sieve_small).
         uint8_t* bytes = reinterpret_cast<uint8_t*>(words_.data());
-#if ERA_S30A
-        if (s30a_) sieve_small_aligned(bytes, k_low, count, bytes_needed);
-        else
-#endif
-        for (uint64_t sb = 0; sb < bytes_needed; sb += sub_block_bytes_) {
-            uint64_t se = std::min(sb + sub_block_bytes_, bytes_needed);
-            uint64_t sb_bit = sb * 8;
-            presieve_.fill(words_.data() + sb / 8, k_low + sb_bit, std::min<uint64_t>(count - sb_bit, (se - sb) * 8));
-            uint64_t rebase = (se == bytes_needed) ? bytes_needed : 0;
-            erat::cross_off_class<0>(bytes, se, small_[0].data(), small_[0].data() + small_[0].size(), rebase);
-            erat::cross_off_class<1>(bytes, se, small_[1].data(), small_[1].data() + small_[1].size(), rebase);
-            erat::cross_off_class<2>(bytes, se, small_[2].data(), small_[2].data() + small_[2].size(), rebase);
-            erat::cross_off_class<3>(bytes, se, small_[3].data(), small_[3].data() + small_[3].size(), rebase);
-            erat::cross_off_class<4>(bytes, se, small_[4].data(), small_[4].data() + small_[4].size(), rebase);
-            erat::cross_off_class<5>(bytes, se, small_[5].data(), small_[5].data() + small_[5].size(), rebase);
-            erat::cross_off_class<6>(bytes, se, small_[6].data(), small_[6].data() + small_[6].size(), rebase);
-            erat::cross_off_class<7>(bytes, se, small_[7].data(), small_[7].data() + small_[7].size(), rebase);
-        }
+        sieve_small(bytes, k_low, count, bytes_needed);
         // Wheel indices below skip_below_k_ are not part of the range: index
         // 0 (the number 1, nothing marks it) and, with --start, the head of
         // the first word that split_ranges rounded the start down into.
@@ -259,21 +221,6 @@ private:
         if (const uint64_t rem = count % 64)
             primes += static_cast<uint64_t>(__builtin_popcountll(~wp[full] & ((uint64_t{1} << rem) - 1)));
         return primes;
-    }
-
-    // Small tier: appends the state of every prime from `next` on whose
-    // square falls below this segment's end, one list per residue class
-    // (erat::small_state).
-    __attribute__((noinline)) static void activate_dense(const std::vector<uint64_t>& primes, size_t& next,
-                               std::vector<erat::DenseState>* state,
-                               uint64_t high_n, uint64_t low_n, uint64_t k_low) {
-        while (next < primes.size()) {
-            uint64_t p = primes[next];
-            if (p * p >= high_n) break;
-            const erat::DenseState st = erat::small_state(p, std::max(p * p, low_n), k_low);
-            state[(st.qw >> 3) & 7].push_back(st);
-            ++next;
-        }
     }
 
     // med64 tier: the smallest multiplier coprime with 210 (multiples of 7
@@ -371,7 +318,7 @@ private:
         process_med64<7>(bytes, bytes_needed);
     }
 
-#if ERA_S30A
+    // The presieve pattern into the sub-block starting at byte sb.
     void fill_sub(uint64_t sb, uint64_t k_low, uint64_t count, uint64_t bytes_needed) {
         const uint64_t se = std::min(sb + sub_block_bytes_, bytes_needed);
         const uint64_t sb_bit = sb * 8;
@@ -402,18 +349,25 @@ private:
         small_new_.resize(keep);
     }
 
-    // The small tier by whole turns, one sub-block at a time; the next
-    // sub-block is filled first so the current one's last turns can spill
-    // into it. The previous segment's spill (under one sub-block) is ORed
-    // into the first sub-block right after its fill.
-    void sieve_small_aligned(uint8_t* bytes, uint64_t k_low, uint64_t count, uint64_t bytes_needed) {
+    // Small tier: every prime by whole turns of the mod-30 wheel, one
+    // L1-sized sub-block at a time, so its marks land in L1 instead of
+    // sweeping the whole (L2-sized) segment (primesieve 13.0's aligned
+    // EratSmall). The next sub-block is filled before the current one is
+    // crossed off, so a prime's last turn spills into it; the last
+    // sub-block spills into the area after the segment, which the next
+    // segment ORs into its first sub-block right after filling it (a spill
+    // is shorter than the prime, so within one sub-block and one segment).
+    // Turn bases stay relative to the segment's first byte until the last
+    // sub-block rebases them. See
+    // docs/RESEARCH.md#small-tier-by-whole-mod-30-turns-the-spill-in-the-next-sub-block-the-cutoff-up-to-the-whole-sub-block-kept-2026-12-01.
+    void sieve_small(uint8_t* bytes, uint64_t k_low, uint64_t count, uint64_t bytes_needed) {
         fill_sub(0, k_low, count, bytes_needed);
         if (prev_bytes_) {
             const uint64_t* src = words_.data() + prev_bytes_ / 8;
-            const size_t n = (std::min(ovf_bytes_, bytes_needed) + 7) / 8;
+            const size_t n = (std::min(spill_bytes_, bytes_needed) + 7) / 8;
             for (size_t i = 0; i < n; ++i) words_[i] |= src[i];
         }
-        std::memset(bytes + bytes_needed, 0, ovf_bytes_);
+        std::memset(bytes + bytes_needed, 0, spill_bytes_);
         for (uint64_t sb = 0; sb < bytes_needed; sb += sub_block_bytes_) {
             const uint64_t se = std::min(sb + sub_block_bytes_, bytes_needed);
             if (se < bytes_needed) fill_sub(se, k_low, count, bytes_needed);
@@ -430,9 +384,9 @@ private:
         }
         // New primes whose first hit lies past this segment wait, rebased.
         for (erat::DenseState& st : small_new_) st.pos = static_cast<uint32_t>(st.pos - bytes_needed);
+        // A partial segment ends its chunk: the next one starts afresh.
         prev_bytes_ = bytes_needed % 8 == 0 ? bytes_needed : 0;
     }
-#endif
 
 
     // Medium tier over the whole segment, one call per residue class PR (a
@@ -461,7 +415,14 @@ private:
     // Dense tiers' per-prime state (erat_small.hpp), in lockstep with
     // small_primes/medium_primes as they activate -- no bucket, walked
     // every segment (small: every sub-block).
-    std::vector<erat::DenseState> small_[8]; // one list per residue class p % 30
+    // Small tier, one list per residue class p % 30: qw = (qp << 6) | (pr << 3),
+    // pos = the base of the prime's next turn (its phase-0 hit). small_new_:
+    // primes not yet aligned to a turn (sieve_small).
+    std::vector<erat::DenseState> small_[8];
+    std::vector<erat::DenseState> small_new_;
+    uint64_t small_max_ = 0;    // the largest small prime allowed: sub-block and segment
+    uint64_t spill_bytes_ = 0;  // the spill area after the segment (one sub-block)
+    uint64_t prev_bytes_ = 0;   // the previous segment's length if whole (its spill starts there), 0 at a chunk's start
     // Medium tier, struct of arrays per residue class p % 30 (see
     // erat_small.hpp::cross_off_medium): (pos << 6) | w, and read-only qp as
     // 1-byte deltas from the class's first prime (medium_qp_base_).
@@ -477,19 +438,6 @@ private:
     std::array<std::vector<erat::DenseState>, 384> m64_nxt_{};
     bool med64_reserved_ = false;
 
-#if ERA_S30A
-    // New small primes (small_state: cycle base and phase), aligned once the
-    // sub-block of their first hit is filled.
-    std::vector<erat::DenseState> small_new_;
-    bool s30a_ = false;
-#endif
-#if ERA_S30A
-    // The spill area after the segment (one sub-block), and the previous
-    // segment's length when it was whole (its spill starts there), 0 at a
-    // chunk's start.
-    uint64_t ovf_bytes_ = 0;
-    uint64_t prev_bytes_ = 0;
-#endif
 
     uint64_t skip_below_k_ = 1; // first wheel index that counts (set_skip_below_k)
 

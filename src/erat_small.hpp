@@ -77,8 +77,10 @@ struct SmallPending {
     uint64_t j;
 };
 
-// Small tier: crosses off p = 30*qp + R[PR] in s[0, end), from the pending
-// hit at phase j of the cycle based at byte b; returns the first hit at or
+// The base-prime sieve's kernel (base_sieve.hpp; the segment's small tier
+// was this until 2026-12-01, now cross_off_turns): crosses off p = 30*qp +
+// R[PR] in s[0, end), from the pending hit at phase j of the cycle based at
+// byte b, with nothing written at or past `end`; returns the first hit at or
 // past `end` the same way. The phase-j hit is at b + o_j, o_j = qp*(R[j]-1) +
 // C(PR, j), and R[j] - 1 = 0, 6, 10, 12, 16, 18, 22, 28 for every class: three
 // bases moving by p per cycle (q = s + b, q + 6qp, q + 10qp) and two fixed
@@ -172,13 +174,14 @@ __attribute__((always_inline)) inline SmallPending cross_off(uint8_t* s, uint64_
     return {q - sa, 7}; // hit 7 is past `end` from the loop exit
 }
 
-// Aligned small tier (ERA_S30A, SegmentSieve): crosses off p = 30*qp + R[PR]
-// by whole turns of the mod-30 wheel from the cycle base b (its phase-0 hit)
+// Small tier (SegmentSieve::sieve_small): crosses off p = 30*qp + R[PR] by
+// whole turns of the mod-30 wheel from the cycle base b (its phase-0 hit)
 // while b < end, the 8 hits of a turn with one bounds check and the same
-// addressing as cross_off's loop; the last turn's hits past `end` land in
-// the next sub-block or the spill area after the segment (hit 7 is less than
-// p bytes past its base). Returns the first base at or past `end`.
-// primesieve 13.0's aligned loop (Mod30Wheel.hpp, crossOffAligned).
+// addressing as cross_off's loop, no entry switch and no exit chain; the
+// last turn's hits past `end` land in the next sub-block or the spill area
+// after the segment (hit 7 is less than p bytes past its base). Returns the
+// first base at or past `end`. primesieve 13.0's aligned loop
+// (Mod30Wheel.hpp, crossOffAligned).
 template <int PR>
 __attribute__((always_inline)) inline uint64_t cross_off_turns(uint8_t* s, uint64_t end, uint64_t qp, uint64_t b) {
     const uint64_t p = 30 * qp + R[PR];
@@ -203,9 +206,10 @@ __attribute__((always_inline)) inline uint64_t cross_off_turns(uint8_t* s, uint6
     return q - sa;
 }
 
-// Aligned small tier (ERA_S30A): every state in [first, last) of class PR
-// by whole turns over s[0, end) (cross_off_turns), pos the next turn's base,
-// rebased by `rebase` bytes on the segment's last sub-block.
+// Small tier: every state in [first, last) -- all of residue class PR -- by
+// whole turns over s[0, end) (cross_off_turns), pos the next turn's base,
+// rebased by `rebase` bytes on the segment's last sub-block. One list per
+// class, so PR is a template parameter, not a switch per prime.
 template <int PR>
 __attribute__((noinline)) void cross_turns_class(uint8_t* s, uint64_t end, DenseState* first, DenseState* last,
                                                  uint64_t rebase) {
@@ -266,7 +270,7 @@ done:
 // Runs every state in [first, last) -- all of residue class PR -- over
 // s[0, end), then rebases each pending cycle base by `rebase` bytes (the
 // segment's byte width on its last pass over a segment, 0 otherwise). One
-// list per class (see SegmentSieve::small_) so the class dispatch happens
+// list per class (sieve_base_primes's) so the class dispatch happens
 // once per list, not as an unpredictable switch per prime. Out of line,
 // with cross_off inlined into it.
 template <int PR>

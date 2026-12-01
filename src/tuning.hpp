@@ -84,10 +84,6 @@ struct SievePlan {
     uint64_t sparse_num = 1, sparse_den = 1, sparse_den_auto = 1;
     bool sparse_l3_gate = false;     // the cutoff came from the L3 per active thread
     bool med64_l2_gate = false;      // med64 = the whole segment, from the small-L2 rule
-    bool small_l2_gate = false;      // small cutoff 1/2 of the sub-block, same rule
-    bool small_e_gate = false;       // small cutoff the whole sub-block: most threads on E-cores
-    unsigned small_e_threads = 0;    // threads expected on the cores with the smaller L1d
-    unsigned small_e_cores = 0;      // CPUs with the smaller L1d (a hybrid's E-cores)
     bool half_l2_few_primes = false; // base at half the whole-L2 width: one per core, few base primes
     bool whole_l2_base = false;
     bool sub_block_whole_l1d = false;
@@ -173,29 +169,16 @@ inline SievePlan plan_sieve(const Options& opt, const BasePrimes& base, uint64_t
                          : seg_k_width_from_l2_bytes(l2_core);
 
     // A core with an L2 of 256 KiB or less (i5-3470, Ivy Bridge): the old
-    // core the small-cutoff and med64 rules below key on. --l2-bytes counts
-    // as the L2 here.
+    // core the med64 rule below keys on. --l2-bytes counts as the L2 here.
     constexpr uint64_t SMALL_L2_BYTES = 256 * uint64_t{1024};
     const bool small_l2_core = l2_core && l2_core <= SMALL_L2_BYTES;
 
-    // Small/med64 cutoff, as a fraction of the sub-block: 1/4, tuned jointly
-    // with med64_limit below
-    // (docs/RESEARCH.md#small_limit-re-tuned-jointly-with-med64_limit-kept-2026-09-26).
-    // 1/2 on a small-L2 core, where the primes just above it are better off
-    // L1-blocked
-    // (docs/RESEARCH.md#small-cutoff-12-of-the-sub-block-on-a-256-kib-l2-core-kept-2026-10-06).
-    // --tune small=a/b overrides.
-    uint64_t small_num = 1, small_den = 4;
-    if (opt.tune_small.den) { small_num = opt.tune_small.num; small_den = opt.tune_small.den; }
-    else if (small_l2_core) { small_den = 2; P.small_l2_gate = true; }
-
     // The small tier is crossed off one sub-block at a time (see
-    // SegmentSieve::sieve_and_emit); sub-block = half the detected L1d
+    // SegmentSieve::sieve_small); sub-block = half the detected L1d
     // (sub_block_from_l1_bytes), the whole of it with one thread per core
     // (finish_threads).
     uint64_t l1_bytes = opt.l1_bytes_override ? opt.l1_bytes_override : detect_cpu_cache_info(0, 1).total_bytes;
     cfg.sub_block_bytes = sub_block_from_l1_bytes(l1_bytes);
-    uint64_t small_limit = cfg.sub_block_bytes * small_num / small_den;
     uint64_t l1_max = l1_bytes ? l1_bytes : 32 * 1024; // largest per-core L1d (segment ceiling below)
 
     // Hybrid P-core/E-core correction: the detection above reads cpu0 only.
@@ -219,51 +202,22 @@ inline SievePlan plan_sieve(const Options& opt, const BasePrimes& base, uint64_t
         for (uint64_t s : topo.l1_raw) if (s > max_l1_raw) max_l1_raw = s;
         if (!opt.l1_bytes_override) {
             l1_max = max_l1_raw;
-            if (max_l1_raw > topo.l1_raw[0]) {
-                cfg.sub_block_bytes = sub_block_from_l1_bytes(max_l1_raw);
-                small_limit = cfg.sub_block_bytes * small_num / small_den;
-            }
+            if (max_l1_raw > topo.l1_raw[0]) cfg.sub_block_bytes = sub_block_from_l1_bytes(max_l1_raw);
         }
         // One thread per core: half the L1d is an HT pair's share, so with
         // no more threads than physical cores the sub-block takes the whole
         // L1d (Linux spreads threads one per core, P-cores first). Only
         // cores with the largest L1d count, each CPU on a shared L1d as
-        // 1/sharers of a core; --l1-bytes doesn't switch it off.
-        // small_limit keeps the half-L1d value. See
+        // 1/sharers of a core; --l1-bytes doesn't switch it off. See
         // docs/RESEARCH.md#sub-block-the-whole-l1d-when-each-thread-has-a-core-to-itself-kept-2026-10-01.
         double big_cores = 0;
         for (size_t c = 0; c < topo.l1_raw.size(); ++c)
             if (topo.l1_raw[c] == max_l1_raw && topo.l1_sharers[c] > 0) big_cores += 1.0 / topo.l1_sharers[c];
         P.l1_big_cores = static_cast<unsigned>(big_cores + 0.5);
         // Applied in finish_threads, against the threads that actually run.
-
-        // Small cutoff = the whole sub-block when a hybrid's E-cores (the
-        // CPUs with the smaller L1d) carry the run: Gracemont pays far more
-        // for med64's L1 miss on every hit than for the small tier's calls,
-        // the big cores the other way round (i5-1235U pinned: -26% on its
-        // E-cores, +10% on its P-cores), so it pays only where the E-cores
-        // do most of the work -- at least twice as many E-cores as big cores
-        // (1235U: 8 and 2; the i5-13500's 8 and 6 lose 2-7%) and more than
-        // half the threads on them. Linux places threads one per big core
-        // first, then on the E-cores, then on the big cores' SMT siblings.
-        // --tune small overrides. See
-        // docs/RESEARCH.md#small-cutoff-re-swept-with-the-cheaper-small-tier-the-whole-sub-block-on-e-core-majority-runs-kept-2026-11-16.
-        unsigned small_l1_cpus = 0;
-        for (uint64_t s : topo.l1_raw) if (s && s < max_l1_raw) ++small_l1_cpus;
-        P.small_e_cores = small_l1_cpus;
-        const unsigned on_big = std::min(opt.threads, P.l1_big_cores);
-        P.small_e_threads = std::min(small_l1_cpus, opt.threads - on_big);
-        if (!opt.tune_small.den && P.l1_big_cores && small_l1_cpus >= 2 * P.l1_big_cores &&
-            2 * P.small_e_threads > opt.threads) {
-            small_num = 1;
-            small_den = 1;
-            P.small_l2_gate = false;
-            P.small_e_gate = true;
-            small_limit = cfg.sub_block_bytes;
-        }
     }
     // --tune subblock=a/b: the sub-block as a/b of the largest L1d, in place
-    // of both rules (small_limit keeps its half-L1d value).
+    // of both rules.
     if (opt.tune_subblock.den) {
         cfg.sub_block_bytes = std::max<uint64_t>(64, l1_max * opt.tune_subblock.num / opt.tune_subblock.den / 64 * 64);
         P.sub_block_tuned = true;
@@ -291,6 +245,18 @@ inline SievePlan plan_sieve(const Options& opt, const BasePrimes& base, uint64_t
     // The same condition gates the lowered sparse cutoffs below.
     const bool sparse_regime = base_limit >= seg_k_width;
     const bool one_per_core = P.l1_big_cores && opt.threads <= P.l1_big_cores;
+
+    // Small/med64 cutoff: the whole sub-block the threads cross off in --
+    // finish_threads doubles it to the whole L1d when every thread has a core,
+    // which one_per_core predicts from -t -- and at most the segment
+    // (classify). The small tier goes by whole wheel turns with no exit check
+    // (SegmentSieve::sieve_small), so a prime pays the same per hit up to the
+    // sub-block; a turn's spill needs p <= the sub-block and the segment. See
+    // docs/RESEARCH.md#small-tier-by-whole-mod-30-turns-the-spill-in-the-next-sub-block-the-cutoff-up-to-the-whole-sub-block-kept-2026-12-01.
+    // --tune small=a/b takes a/b of it.
+    const uint64_t small_sub = !P.sub_block_tuned && one_per_core ? cfg.sub_block_bytes * 2 : cfg.sub_block_bytes;
+    const uint64_t small_limit =
+        opt.tune_small.den ? small_sub * opt.tune_small.num / opt.tune_small.den : small_sub;
     cfg.huge_arenas = opt.huge >= 0 ? opt.huge != 0 : one_per_core;
     // With few base primes (<= 40K, sqrt(N) ~ 500K) the whole-L2 width
     // below doesn't pay: more segments cost little while the primes are
@@ -437,6 +403,7 @@ inline SievePlan plan_sieve(const Options& opt, const BasePrimes& base, uint64_t
     // max(sp_limit, presieve_max + 1) up -- a run of it, not a copy (50M
     // primes at 1e18) -- and only the dense tiers' primes are listed.
     auto classify = [&](TierSet& t, uint64_t m64_limit, uint64_t sp_limit) {
+        const uint64_t small_cut = std::min(small_limit, t.width / 8); // a small prime spills into one segment at most
         const uint64_t sparse_from = std::max(sp_limit, presieve_max + 1);
         t.sparse = base.from(sparse_from);
         base.for_each(0, sparse_from, [&](uint64_t p) {
@@ -445,7 +412,7 @@ inline SievePlan plan_sieve(const Options& opt, const BasePrimes& base, uint64_t
                 return;
             if (p >= sp_limit)
                 throw std::logic_error("classify: a prime below the largest pre-sieve prime isn't pre-sieved");
-            if (p < small_limit) t.small.push_back(p);
+            if (p <= small_cut) t.small.push_back(p);
             else if (p < m64_limit) t.med64.push_back(p);
             else t.medium.push_back(p);
         });
@@ -564,11 +531,10 @@ inline void print_plan(const SievePlan& P, const Options& opt, unsigned actual_t
     if (P.half_l2_few_primes)
         std::fprintf(stderr, "  segment: half the whole-L2 width (one thread per core, %s base primes <= 40,000)\n",
                      format_thousands(P.base_count).c_str());
-    if (P.small_l2_gate)
-        std::fprintf(stderr, "  small cutoff: 1/2 of the sub-block (L2 of 256 KiB or less)\n");
-    if (P.small_e_gate)
-        std::fprintf(stderr, "  small cutoff: the whole sub-block (%u of %u threads on %u E-cores, %u big cores)\n",
-                     P.small_e_threads, opt.threads, P.small_e_cores, P.l1_big_cores);
+    if (opt.tune_small.den)
+        std::fprintf(stderr, "  small cutoff: %llu/%llu of the sub-block (--tune small)\n",
+                     static_cast<unsigned long long>(opt.tune_small.num),
+                     static_cast<unsigned long long>(opt.tune_small.den));
     if (P.med64_l2_gate)
         std::fprintf(stderr, "  med64 cutoff: the whole segment (L2 of 256 KiB or less)\n");
     if (P.narrow_k_end) {

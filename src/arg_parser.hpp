@@ -61,7 +61,7 @@ struct Options {
         uint64_t num = 0;
         uint64_t den = 0;
     };
-    Fraction tune_small;  // small/med64 cutoff, default 1/4
+    Fraction tune_small;  // small/med64 cutoff, as a/b of the sub-block, default 1/1; in [0, 1]
     Fraction tune_med64;  // med64/medium cutoff, default 1/6 (0 = no med64 tier)
     Fraction tune_sparse; // medium/sparse cutoff, default 1/1, 1/2 or 1/4 (tuning.hpp); in (0, 1]
     Fraction tune_subblock; // small-tier sub-block as a/b of the L1d, default 1/2 (1/1 one thread per core); in (0, 1]
@@ -213,7 +213,13 @@ inline void parse_tune(Options& opt, const std::string& kv) {
     const size_t eq = kv.find('=');
     if (eq == std::string::npos) throw std::runtime_error("--tune expects key=value, not '" + kv + "'");
     const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
-    if (k == "small") opt.tune_small = parse_fraction(k, v);
+    if (k == "small") {
+        // At most the sub-block: a small prime's last turn spills into the
+        // next sub-block only (SegmentSieve::sieve_small).
+        opt.tune_small = parse_fraction(k, v);
+        if (opt.tune_small.num > opt.tune_small.den)
+            throw std::runtime_error("--tune small: expected a fraction in [0, 1], not '" + v + "'");
+    }
     else if (k == "med64") opt.tune_med64 = parse_fraction(k, v);
     else if (k == "sparse") {
         // Lowering only: the dense tiers' state is sized for p < the segment
@@ -280,8 +286,8 @@ inline void print_usage(const char* prog) {
         "      --debug-idle       Print how far apart the threads finished\n"
         "\n"
         "Fine tuning (--tune key=value, repeatable; see docs/RESEARCH.md):\n"
-        "      small=a/b          Small/med64 cutoff, as a/b of the L1 sub-block (default\n"
-        "                         1/4; 1/2 on an L2 of 256 KiB or less)\n"
+        "      small=a/b          Small/med64 cutoff, as a/b of the L1 sub-block, in\n"
+        "                         [0, 1] (default 1/1: the whole sub-block)\n"
         "      med64=a/b          med64/medium cutoff (default 1/6; 0 = no med64)\n"
         "      sparse=a/b         Medium/sparse cutoff, in (0, 1] (default 1/1;\n"
         "                         5/8 once sqrt(N) passes the segment width, and\n"
