@@ -450,7 +450,11 @@ expect_log "small: the whole L1d, one per core" "^Starting.* 3474 small base pri
 L3_KB=$(cat /sys/devices/system/cpu/cpu0/cache/index3/size 2>/dev/null | tr -d 'K')
 if [ -n "$L3_KB" ] && [ "$(cat /sys/devices/system/cpu/cpu0/cache/index3/level 2>/dev/null)" = "3" ] && [ "$L3_KB" -ge 4096 ]; then
     expect_log "1/4 cutoff by L3 per active thread (-t 1)" "sparse cutoff: 1/4 of the segment \(L3 per active thread >= 4 MiB\)" 10000000000000 --start 9999999000000 -t 1
-    expect_log "no sparse tier at 1e12 (-t 1, one-octave margin)" "^Starting 1 threads.* 0 sparse" 1000000000000 --start 999999000000 -t 1
+    # A 384 KiB segment (3.1M wheel indices, the whole forced L2 with one thread per core):
+    # 1/4 of it is below sqrt(1e12) = 1e6 but less than an octave below, so the margin keeps
+    # the sparse tier away (--tune sparse=1/4 would put 35,108 primes in it). Fixed sizes: a
+    # 256 KiB L2 leaves a 128 KiB segment, where a whole octave does land.
+    expect_log "no sparse tier at 1e12 (-t 1, one-octave margin)" "^Starting 1 threads.* 0 sparse" 1000000000000 --start 999999000000 -t 1 --l1-bytes 32768 --l2-bytes 393216
 else
     echo "SKIP 1/4 cutoff by L3 per active thread (cpu0's L3 undetected or < 4 MiB)"
 fi
