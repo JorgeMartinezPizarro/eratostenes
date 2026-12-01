@@ -601,6 +601,52 @@ machines unchanged: the 256 KiB-L2 cores keep 1/2, the rest 1/4. Not covered: an
 CPU (N100: one L1d size, nothing to tell it apart by cache); the 2x threshold sits between the
 two hybrids measured (4x on, 1.33x off).
 
+### Small tier by whole mod-30 turns, the spill in the next sub-block: the cutoff up to the whole sub-block (`ERA_S30A`, measured, not adopted yet, 2026-12-01)
+
+primesieve 13.0's change ([entry](#primesieve-130-master-28aadb24-unreleased-aligned-wheel-turns-and-an-overflow-area-on-the-fleet-measured-2026-12-01))
+in our small tier. Every small prime sits at the start of a turn of the mod-30 wheel (its phase-0 hit, the
+cycle base of `cross_off`); `erat::cross_off_turns` crosses off its 8 hits per turn with one bounds check,
+no entry switch and no exit chain, and the last turn's hits past the sub-block land in the next one, which
+is filled (pre-sieve) before the current one is crossed off. The last sub-block spills past the segment
+into an area of one sub-block that the next segment ORs into its first sub-block after filling it. A new
+prime waits until the sub-block of its first hit is filled, crosses off the rest of that turn and joins
+its class list. Small primes must be at most the sub-block, and the segment at least the sub-block (a
+narrower `-s` keeps the checked tier). Counts equal to the current code at 72 cases x 3 cutoffs (to the
+64-bit ceiling, `--start`, `-s 70000`, 1-12 threads); `make test` passes; off, the build is the current
+one instruction for instruction.
+
+The fleet, cycles against the current code (wall on the i5-1235U), 3 interleaved rounds, medians; the
+cutoff is a/b of the half-L1d sub-block (`--tune small`, 1/4 by default):
+
+| | cutoff | 1e11, 1 thread | 1e11, all | 1e13 tail, all | 1e15 tail, all | 1e15 tail, 1 thread |
+|---|---|---:|---:|---:|---:|---:|
+| i5-11400F (12) | current code at 1/1 | 1.131 | 1.100 | 1.041 | 1.016 | 1.037 |
+| | aligned, 1/4 | 0.947 | 0.931 | 0.945 | 0.966 | 1.003 |
+| | aligned, 1/2 | 0.924 | 0.864 | 0.904 | 0.941 | 1.011 |
+| | aligned, 1/1 | 0.904 | 0.822 | 0.883 | 0.924 | 0.948 |
+| i7-4770HQ (8) | aligned, 1/1 | 0.900 | 0.868 | 0.904 | 0.927 | 0.926 |
+| i5-1235U (12) | aligned, 1/1 | 0.850 | 0.913 | 0.898 | 0.931 | 0.925 |
+| i7-620M (4) | aligned, 1/1 | 0.913 | 0.888 | 0.894 | 0.940 | 0.947 |
+
+- 3 of 3 rounds below the current code everywhere at 1/1 but two dev PC tails (2/3). The current code
+  at 1/1 costs 4-13% on the dev PC and moves -3.8..+3.5% on the Macs: the per-call entry and exit are what kept
+  the cutoff at 1/4 ([entry](#small-cutoff-re-swept-with-the-cheaper-small-tier-the-whole-sub-block-on-e-core-majority-runs-kept-2026-11-16)).
+  Aligned, the higher the cutoff the better.
+- The 1235U at 12 threads already runs 1/1 (the E-core rule), so its default and 1/1 tie there and 1/2
+  loses.
+- With one thread per core the sub-block is the whole L1d: cutting at the whole sub-block (2/1 of the
+  half-L1d value, 48K on the dev PC) is another -1.4 / -1.5% at 1e11 on 1 and 6 threads (3/3), a tie at
+  the 1e15 tail. At 12 threads the whole-L1d sub-block with that cutoff loses 3-32%: the half-L1d
+  sub-block under SMT holds.
+- Against 13.0 at 1e11 on one thread: 1.16-1.17x in cycles on the dev PC and the 4770HQ (was 1.29-1.32x),
+  1.05x on the 620M, 1.08x wall on the 1235U; at the 1e15 tail on one thread 0.90-0.97x on all four.
+
+The same in med64 (`ERA_M64A`, tried, removed): med64 primes up to half the segment by whole mod-30 turns
+with the spill after the segment, merged after the fills. Instructions -10..-20%, cycles +0.7..+8% on
+every machine (the 620M's tails -1.4 / -0.8%): med64 is bound by its L1 misses, not its instructions,
+and the mod-30 turn crosses off the multiples of 7 that its mod-210 stepping skips (+16.7% hits). With
+12 threads on the dev PC the aligned primes cost 37.1G against 42.1G for the whole tier before.
+
 ## Medium tier
 
 `cross_off_medium` takes the primes above the med64 band (p >= seg_k_width / 6 by default; with at
@@ -1422,6 +1468,62 @@ Divided by its hits (the sum of 1/p over its primes times the density of its whe
   measured, and WSL can't pin threads to the host's cores (`-t 6` on CPUs 0,2,..,10 and on 0-5 give the same),
   so the sibling itself was not isolated directly.
 
+### primesieve 13.0 (master 28aadb24, unreleased): aligned wheel turns and an overflow area, on the fleet (measured, 2026-12-01)
+
+What changed (PR #204, one commit; the binary still says 12.18, the ChangeLog 13.0). EratSmall and
+EratMedium keep every prime at the first multiple of a mod-30 wheel turn, `p * (30t + 1)`, in one
+bucket list per residue class, so the 8 masks and offsets of a turn are compile-time constants and the
+loop checks the end once per 8 hits, with no entry switch and no tail: the last turn's hits past the
+segment land in an overflow area after the sieve array, merged (AND) into the next segment after its
+pre-sieve (`Erat::mergeOverflow`). A new prime is aligned once (`alignSievingPrime` crosses off the rest
+of its turn). EratSmall takes primes up to the L1d size (`FACTOR_ERATSMALL` 0.2 to 1.0) in L1-sized
+chunks; EratMedium aligns its primes up to half the sieve and stops at 1.5x it (was 3.0x), so more go
+to EratBig; the sort by wheel index is gone. The PR's own figures: Apple M2 1e11 one thread -26.6%,
+1e12 8 threads -15.2%; 2x EPYC 7642 -13.0% and, at 16 threads, -3.5%; branch misses -52..-57%.
+
+The fleet, eratostenes e4459d7 against 12.18 and 13.0 built the same way (CMake Release, static),
+3 interleaved rounds with the order rotated, wall medians, counts equal, the Macs' fans at max, no
+throttling. Tails: the last 1e11 below N (5e10 on the 620M), 1e10 at one thread:
+
+| wall | i5-11400F (12) | i7-4770HQ (8) | i5-1235U (12) | i7-620M (4) |
+|---|---:|---:|---:|---:|
+| 13.0 / 12.18, 1e11 one thread | 0.82 | 0.82 | 0.76 | 0.92 |
+| ours / 12.18, 1e11 one thread | 1.08 | 1.06 | 0.97 | 1.06 |
+| ours / 13.0, 1e11 one thread | 1.32 | 1.29 | 1.28 | 1.14 |
+| ours / 13.0, 1e11 all threads | 0.88 | 0.71 | 0.85 | 0.75 |
+| ours / 13.0, 1e12 all threads | 0.89 | 0.75 | 0.92 | -- |
+| ours / 13.0, 1e13 tail, all threads | 0.91 | 0.80 | 1.02 | 0.92 |
+| ours / 13.0, 1e15 tail, all threads | 0.84 | 0.88 | 0.94 | 0.95 |
+| ours / 13.0, 1e17 tail, all threads | 0.84 | 0.92 | 0.84 | 0.96 |
+| ours / 13.0, 1e15 tail, one thread | 1.00 | 1.03 | 1.05 | 0.95 |
+| 13.0 / 12.18, 1e17 tail, all threads | 1.06 | 0.97 | 0.99 | 1.02 |
+
+Ours below 13.0 in 3 of 3 rounds at every all-thread row but the 1235U's 1e13 tail (0/3), and in none
+at 1e11 on one thread. At one thread we were already behind 12.18 at 1e11 except on the 1235U.
+
+Dev PC, `perf record -e cycles:u`, by tier:
+
+| G cycles | total | small / EratSmall | med64 / EratMedium | medium | EratBig | pre-sieve | branch misses |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1e11 one thread, 12.18 | 44.9 | 19.6 | 22.6 | | | 2.3 | 522M |
+| 1e11 one thread, 13.0 | 37.4 | 22.9 | 11.7 | | | 2.0 | 230M |
+| 1e11 one thread, ours | 50.0 | 16.9 | 25.3 | 4.2 | | 3.2 | 646M |
+| 1e17 tail 12 threads, 12.18 | 384.6 | 44.1 | 70.5 | | 254.3 | 4.6 | 1027M |
+| 1e17 tail 12 threads, 13.0 | 399.4 | 51.7 | 41.3 | | 288.5 | 4.5 | 374M |
+
+- 13.0's gain at one thread is EratMedium at half the cycles (the alignment, and fewer mispredicts:
+  no switch per prime, one exit per prime); EratSmall costs more because it now takes the primes up to
+  the L1d size. The tiers cut at different primes, so a tier's cycles don't compare across programs.
+  Our dense tiers together (small + med64 + medium, 46.4G) against 13.0's (34.6G) are the gap: med64
+  checks the end once per hit, and the small tier enters through a switch on the pending phase and
+  leaves through a checked chain.
+- Up top at 12 threads, 13.0 is slower than 12.18 on the dev PC (+6% wall at the 1e17 tail): EratBig
+  +34G with the medium cutoff at 1.5x the sieve, EratMedium -29G, EratSmall +8G. The 4770HQ and the
+  1235U don't lose there (0.97, 0.99). Kim's protocol is one thread at 1e11 and 1e10, which doesn't
+  reach it.
+- Tried in med64 (loses) and in the small tier (wins 5-18%, the cutoff up to the whole sub-block):
+  [entry](#small-tier-by-whole-mod-30-turns-the-spill-in-the-next-sub-block-the-cutoff-up-to-the-whole-sub-block-era_s30a-measured-not-adopted-yet-2026-12-01).
+
 ## Segment and sub-block sizing
 
 `plan_sieve` (src/tuning.hpp) derives every width from sysfs. The base segment is half of
@@ -2113,6 +2215,10 @@ DEFS=-Wa,-mbranches-within-32B-boundaries`. On this core any change can move a h
 
 Where the time still goes, and what nothing measured so far has fixed:
 
+- **One thread at 1e11 against primesieve 13.0**: 1.14-1.32x on the fleet (13.0 is 0.76-0.92x of
+  12.18 there); with all threads we stay at 0.71-0.92x. 13.0 crosses off whole mod-30 wheel turns
+  with an overflow area; the same in our small tier (`ERA_S30A`) takes it to 1.05-1.17x
+  ([entry](#small-tier-by-whole-mod-30-turns-the-spill-in-the-next-sub-block-the-cutoff-up-to-the-whole-sub-block-era_s30a-measured-not-adopted-yet-2026-12-01)).
 - **med64 is 50-64% of the cycles at 1e13-1e14 on every machine**, bound by
   L1 misses, with no lever found
   ([i5-3470 profile](#i5-3470-profile-at-1e12-the-med64-tier-over-the-whole-l2-segment-is-59-of-the-cycles-open-2026-10-04)).

@@ -33,6 +33,16 @@ constexpr uint64_t MAX_SEG_K_WIDTH = uint64_t{1} << 27;
 static_assert(MAX_SEG_K_WIDTH / WHEEL_MOD < erat::QP_LIMIT && MAX_SEG_K_WIDTH < (uint64_t{1} << 30));
 static_assert(MAX_SEG_K_WIDTH / 8 + MAX_SEG_K_WIDTH / WHEEL_MOD * 10 + 16 < erat::MEDIUM_POS_LIMIT);
 
+// ERA_S30A (experimental, off): the small tier by whole mod-30 turns
+// (erat::cross_turns_class), each prime aligned to its turn; the next
+// sub-block is filled before the current one is crossed off, so a turn's
+// spill lands in it, and the last sub-block's spill in an area after the
+// segment that the next segment ORs in after filling its first sub-block.
+// Small primes must be at most the sub-block (--tune small=1/1 at most).
+#ifndef ERA_S30A
+#define ERA_S30A 0
+#endif
+
 class SegmentSieve {
 public:
     // seg_k_width: wheel-index width of a full segment (the last one of a
@@ -51,7 +61,18 @@ public:
           sub_block_bytes_(sub_block_bytes),
           medium_nta_(medium_nta),
           presieve_(presieve),
-          sparse_(seg_k_width / 8, base_prime_max, has_sparse, huge_arenas) {}
+          sparse_(seg_k_width / 8, base_prime_max, has_sparse, huge_arenas) {
+#if ERA_S30A
+        // A small prime is at most the sub-block, so is a turn's spill; it
+        // must fit in the next segment too (a segment narrower than the
+        // sub-block, -s, keeps the checked small tier).
+        s30a_ = seg_k_width / 8 >= sub_block_bytes;
+        if (s30a_) {
+            ovf_bytes_ = (sub_block_bytes + 63) / 64 * 64;
+            words_.resize(words_.size() + ovf_bytes_ / 8, 0);
+        }
+#endif
+    }
 
     // Wheel indices below k are marked composite before extraction (the
     // number 1, and the numbers below a --start that split_ranges rounded
@@ -76,6 +97,10 @@ public:
         for (auto& v : m64_nxt_) v.clear();
         for (auto& v : medium_dyn_) v.clear();
         for (auto& v : medium_qd_) v.clear();
+#if ERA_S30A
+        small_new_.clear();
+        prev_bytes_ = 0;
+#endif
         sparse_.begin_chunk();
     }
 
@@ -107,6 +132,19 @@ public:
             for (auto& v : m64_nxt_) v.reserve(per_list);
             med64_reserved_ = true;
         }
+#if ERA_S30A
+        // New small primes wait in small_new_ until the sub-block of their
+        // first hit is filled (sieve_small_aligned).
+        if (s30a_) while (next_small_idx_ < small_primes.size()) {
+            const uint64_t p = small_primes[next_small_idx_];
+            if (p * p >= high_n) break;
+            if (p > sub_block_bytes_)
+                throw std::runtime_error("SegmentSieve: ERA_S30A needs small primes <= the sub-block (--tune small)");
+            small_new_.push_back(erat::small_state(p, std::max(p * p, low_n), k_low));
+            ++next_small_idx_;
+        }
+        else
+#endif
         activate_dense(small_primes, next_small_idx_, small_, high_n, low_n, k_low);
         activate_med64(med64_primes, next_med64_idx_, m64_cur_.data(), high_n, low_n, k_low);
         activate_medium(medium_primes, next_medium_idx_, medium_dyn_, medium_qd_, medium_qp_base_, medium_qp_last_,
@@ -135,6 +173,10 @@ public:
         // (L2-sized) segment. Pending hits stay relative to the segment's
         // first byte until the last sub-block rebases them.
         uint8_t* bytes = reinterpret_cast<uint8_t*>(words_.data());
+#if ERA_S30A
+        if (s30a_) sieve_small_aligned(bytes, k_low, count, bytes_needed);
+        else
+#endif
         for (uint64_t sb = 0; sb < bytes_needed; sb += sub_block_bytes_) {
             uint64_t se = std::min(sb + sub_block_bytes_, bytes_needed);
             uint64_t sb_bit = sb * 8;
@@ -329,6 +371,70 @@ private:
         process_med64<7>(bytes, bytes_needed);
     }
 
+#if ERA_S30A
+    void fill_sub(uint64_t sb, uint64_t k_low, uint64_t count, uint64_t bytes_needed) {
+        const uint64_t se = std::min(sb + sub_block_bytes_, bytes_needed);
+        const uint64_t sb_bit = sb * 8;
+        presieve_.fill(words_.data() + sb / 8, k_low + sb_bit, std::min<uint64_t>(count - sb_bit, (se - sb) * 8));
+    }
+
+    // New small primes whose first hit is before `se`: the rest of that
+    // turn crossed off (into the next sub-block, already filled, or the
+    // spill area), then filed with the next turn's base.
+    __attribute__((noinline)) void align_small(uint8_t* bytes, uint64_t se) {
+        size_t keep = 0;
+        for (size_t i = 0; i < small_new_.size(); ++i) {
+            const erat::DenseState st = small_new_[i];
+            const uint64_t qp = st.qw >> 6, pr = (st.qw >> 3) & 7, j = st.qw & 7;
+            uint64_t b = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(st.pos)));
+            if (static_cast<int64_t>(b + erat::small_offset(qp, pr, j)) >= static_cast<int64_t>(se)) {
+                small_new_[keep++] = st;
+                continue;
+            }
+            if (j != 0) {
+                for (uint64_t k = j; k < 8; ++k)
+                    bytes[b + erat::small_offset(qp, pr, k)] |= static_cast<uint8_t>(
+                        1u << WHEEL_POS[WHEEL_R[pr] * WHEEL_R[k] % WHEEL_MOD]);
+                b += 30 * qp + WHEEL_R[pr];
+            }
+            small_[pr].push_back({static_cast<uint32_t>((qp << 6) | (pr << 3)), static_cast<uint32_t>(b)});
+        }
+        small_new_.resize(keep);
+    }
+
+    // The small tier by whole turns, one sub-block at a time; the next
+    // sub-block is filled first so the current one's last turns can spill
+    // into it. The previous segment's spill (under one sub-block) is ORed
+    // into the first sub-block right after its fill.
+    void sieve_small_aligned(uint8_t* bytes, uint64_t k_low, uint64_t count, uint64_t bytes_needed) {
+        fill_sub(0, k_low, count, bytes_needed);
+        if (prev_bytes_) {
+            const uint64_t* src = words_.data() + prev_bytes_ / 8;
+            const size_t n = (std::min(ovf_bytes_, bytes_needed) + 7) / 8;
+            for (size_t i = 0; i < n; ++i) words_[i] |= src[i];
+        }
+        std::memset(bytes + bytes_needed, 0, ovf_bytes_);
+        for (uint64_t sb = 0; sb < bytes_needed; sb += sub_block_bytes_) {
+            const uint64_t se = std::min(sb + sub_block_bytes_, bytes_needed);
+            if (se < bytes_needed) fill_sub(se, k_low, count, bytes_needed);
+            const uint64_t rebase = (se == bytes_needed) ? bytes_needed : 0;
+            if (!small_new_.empty()) align_small(bytes, se);
+            erat::cross_turns_class<0>(bytes, se, small_[0].data(), small_[0].data() + small_[0].size(), rebase);
+            erat::cross_turns_class<1>(bytes, se, small_[1].data(), small_[1].data() + small_[1].size(), rebase);
+            erat::cross_turns_class<2>(bytes, se, small_[2].data(), small_[2].data() + small_[2].size(), rebase);
+            erat::cross_turns_class<3>(bytes, se, small_[3].data(), small_[3].data() + small_[3].size(), rebase);
+            erat::cross_turns_class<4>(bytes, se, small_[4].data(), small_[4].data() + small_[4].size(), rebase);
+            erat::cross_turns_class<5>(bytes, se, small_[5].data(), small_[5].data() + small_[5].size(), rebase);
+            erat::cross_turns_class<6>(bytes, se, small_[6].data(), small_[6].data() + small_[6].size(), rebase);
+            erat::cross_turns_class<7>(bytes, se, small_[7].data(), small_[7].data() + small_[7].size(), rebase);
+        }
+        // New primes whose first hit lies past this segment wait, rebased.
+        for (erat::DenseState& st : small_new_) st.pos = static_cast<uint32_t>(st.pos - bytes_needed);
+        prev_bytes_ = bytes_needed % 8 == 0 ? bytes_needed : 0;
+    }
+#endif
+
+
     // Medium tier over the whole segment, one call per residue class PR (a
     // template parameter of the kernel); the rebase is the segment's width.
     template <bool NTA, int PR>
@@ -370,6 +476,20 @@ private:
     std::array<std::vector<erat::DenseState>, 384> m64_cur_{};
     std::array<std::vector<erat::DenseState>, 384> m64_nxt_{};
     bool med64_reserved_ = false;
+
+#if ERA_S30A
+    // New small primes (small_state: cycle base and phase), aligned once the
+    // sub-block of their first hit is filled.
+    std::vector<erat::DenseState> small_new_;
+    bool s30a_ = false;
+#endif
+#if ERA_S30A
+    // The spill area after the segment (one sub-block), and the previous
+    // segment's length when it was whole (its spill starts there), 0 at a
+    // chunk's start.
+    uint64_t ovf_bytes_ = 0;
+    uint64_t prev_bytes_ = 0;
+#endif
 
     uint64_t skip_below_k_ = 1; // first wheel index that counts (set_skip_below_k)
 

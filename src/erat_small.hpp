@@ -172,6 +172,47 @@ __attribute__((always_inline)) inline SmallPending cross_off(uint8_t* s, uint64_
     return {q - sa, 7}; // hit 7 is past `end` from the loop exit
 }
 
+// Aligned small tier (ERA_S30A, SegmentSieve): crosses off p = 30*qp + R[PR]
+// by whole turns of the mod-30 wheel from the cycle base b (its phase-0 hit)
+// while b < end, the 8 hits of a turn with one bounds check and the same
+// addressing as cross_off's loop; the last turn's hits past `end` land in
+// the next sub-block or the spill area after the segment (hit 7 is less than
+// p bytes past its base). Returns the first base at or past `end`.
+// primesieve 13.0's aligned loop (Mod30Wheel.hpp, crossOffAligned).
+template <int PR>
+__attribute__((always_inline)) inline uint64_t cross_off_turns(uint8_t* s, uint64_t end, uint64_t qp, uint64_t b) {
+    const uint64_t p = 30 * qp + R[PR];
+    const uint64_t q6 = qp * 6, q12 = qp * 12;
+    const uint64_t o7 = qp * 28 + C(PR, 7);
+    const uintptr_t sa = reinterpret_cast<uintptr_t>(s);
+    const uintptr_t se = sa + end;
+    uintptr_t q = sa + b, a6 = q + q6, a10 = q + qp * 10;
+    while (q < se) {
+        *reinterpret_cast<uint8_t*>(q + C(PR, 0)) |= M(PR, 0);
+        *reinterpret_cast<uint8_t*>(a6 + C(PR, 1)) |= M(PR, 1);
+        *reinterpret_cast<uint8_t*>(a10 + C(PR, 2)) |= M(PR, 2);
+        *reinterpret_cast<uint8_t*>(a6 + q6 + C(PR, 3)) |= M(PR, 3);
+        *reinterpret_cast<uint8_t*>(a10 + q6 + C(PR, 4)) |= M(PR, 4);
+        *reinterpret_cast<uint8_t*>(a6 + q12 + C(PR, 5)) |= M(PR, 5);
+        *reinterpret_cast<uint8_t*>(a10 + q12 + C(PR, 6)) |= M(PR, 6);
+        *reinterpret_cast<uint8_t*>(q + o7) |= M(PR, 7);
+        q += p;
+        a6 += p;
+        a10 += p;
+    }
+    return q - sa;
+}
+
+// Aligned small tier (ERA_S30A): every state in [first, last) of class PR
+// by whole turns over s[0, end) (cross_off_turns), pos the next turn's base,
+// rebased by `rebase` bytes on the segment's last sub-block.
+template <int PR>
+__attribute__((noinline)) void cross_turns_class(uint8_t* s, uint64_t end, DenseState* first, DenseState* last,
+                                                 uint64_t rebase) {
+    for (DenseState* st = first; st != last; ++st)
+        st->pos = static_cast<uint32_t>(cross_off_turns<PR>(s, end, st->qw >> 6, st->pos) - rebase);
+}
+
 // med64 tier: same contract as cross_off, EratMedium's loop shape -- a
 // switch into a for (;;) with one running byte index and one bounds check
 // per hit, so a call leaves at a single loop exit. Steps on the mod-210
