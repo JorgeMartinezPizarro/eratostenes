@@ -26,6 +26,9 @@
 #            run costs minutes too.
 #   WARMUP   seconds of sieving on every thread before the first pair
 #            (default: 30; 0 = none), see warm_up in scripts/lib.sh
+#   NS       space-separated N list, powers of ten from 1e10 to 1e16
+#            (default: "1e10 1e11 1e12 1e13"); e.g. NS=1e14 for one row.
+#            Each N's pi(N) is known below, so every count is checked.
 #
 # Pairs and means, not "primesieve once, then the best of REPS": a
 # machine's speed drifts over a session, and interleaving the pairs and
@@ -40,6 +43,19 @@ SEGMENT="${SEGMENT:-}"
 REPS="${REPS:-1}"
 WARMUP="${WARMUP:-30}"
 
+# pi(N) for each N, known values, used to catch a silently-wrong
+# build/primesieve mismatch instead of just reporting a (meaningless) time.
+# See scripts/test.sh for the same values at other N. Checked before the
+# build, so a typo stops here.
+read -ra NS <<< "${NS:-1e10 1e11 1e12 1e13}"
+declare -A PI_OF=([1e10]=455052511 [1e11]=4118054813 [1e12]=37607912018 [1e13]=346065536839
+                  [1e14]=3204941750802 [1e15]=29844570422669 [1e16]=279238341033925)
+EXPECTED=()
+for n in "${NS[@]}"; do
+    [ -n "${PI_OF[$n]:-}" ] || { echo "NS: no known pi($n) here (1e10 .. 1e16)" >&2; exit 1; }
+    EXPECTED+=("${PI_OF[$n]}")
+done
+
 if ! command -v primesieve >/dev/null 2>&1; then
     echo "primesieve is not on the PATH -- install it (docs/ISSUES.md: the same version on every machine)" >&2
     echo "for the comparison column." >&2
@@ -53,11 +69,6 @@ source scripts/lib.sh # mean_of, warm_up, clock_start, clock_stop
 warm_up "$BIN" "$THREADS" "$WARMUP"
 clock_start
 
-NS=(1e10 1e11 1e12 1e13)
-# pi(N) for each N above, in the same order -- known values, used to catch
-# a silently-wrong build/primesieve mismatch instead of just reporting a
-# (meaningless) time. See scripts/test.sh for the same values at other N.
-EXPECTED=(455052511 4118054813 37607912018 346065536839)
 
 run_era() { # n expected -> sets t_e
     local out count_e

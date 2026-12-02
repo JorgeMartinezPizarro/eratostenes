@@ -638,6 +638,9 @@ cutoff is a/b of the half-L1d sub-block (`--tune small`, 1/4 by default):
 - The i5-13500 (20 threads, a400545, `make benchmark-ab`, last 1e11 below N, 3 pairs, wall), 1/1 against
   the current code: 1e12 -16.0%, 1e13 -14.6%, 1e15 -10.8%, every run below every current one (2687 small
   primes against 763, sub-block 24 KiB).
+- Up top, the default (4e314ab) against e4459d7 on the dev PC, 5 interleaved rounds, cycles: 1e16 / 1e17 /
+  1e18 tails at 12 threads -4.5 / -2.2 / -3.0% (4/5, 4/5, 3/5 rounds below), and below the 64-bit ceiling
+  (18446744004990074879; 5 threads, the memory cap) the last 1e9 / 1e10 -0.2 / -2.4%: no loss at the top.
 - The 1235U at 12 threads already runs 1/1 (the E-core rule), so its default and 1/1 tie there and 1/2
   loses.
 - With one thread per core the sub-block is the whole L1d: cutting at the whole sub-block (2/1 of the

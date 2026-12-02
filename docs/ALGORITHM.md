@@ -18,8 +18,8 @@ tiny at the top of the range (`sqrt(1e18) = 1e9`, 50.8M primes). Its output is a
 **bitmap on the wheel** (`BasePrimes`): bit k set when `wheel_number(k)` (§2) is
 prime -- 33 MB at 1e18, against 406 MB as a list of `uint64_t`. It is sieved
 straight into that bitmap with the main sieve's own pieces, in 32 KiB windows split
-over the threads: the presieve fill (§3) marks the multiples of 7..163, then the
-small tier's kernel (§6) crosses off the primes from 167 to `N^(1/4)` (at most
+over the threads: the presieve fill (§3) marks the multiples of 7..163, then a
+checked mod-30 kernel (`erat_small.hpp::cross_off`) crosses off the primes from 167 to `N^(1/4)` (at most
 65,536, from a tiny odd sieve). A small rank index gives `pi(x)` for any x in a few
 popcounts. The dense tiers (§6) take their few hundred thousand primes out of the
 bitmap as lists; the sparse tier is just a run of the bitmap, walked bit by bit.
@@ -86,8 +86,9 @@ by its period in between (primesieve's period-sized buffers). `fill()`:
 - un-marks the presieve primes themselves (a table marks p as a multiple of p),
   only for the few segments at the very start of the range (`max_self_k` guard).
 
-It runs per small-tier sub-block (§6), right before that sub-block is crossed off,
-so the fill lands in L1. Its cost is a pass per group, whatever the group's primes,
+It runs per small-tier sub-block (§6), one sub-block ahead of the crossing off (a
+prime's last turn spills into the next sub-block, so that one must be filled
+first), so the fill lands in L1. Its cost is a pass per group, whatever the group's primes,
 which is why coverage stops at 163 (RESEARCH.md has the attempts past it).
 
 ## 4. Segmentation and parallel chunking (`main.cpp`)

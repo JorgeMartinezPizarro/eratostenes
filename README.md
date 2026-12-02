@@ -129,10 +129,10 @@ What this project is built from, one term each — follow the link for the conce
 
 | N | eratostenes | primesieve | ratio |
 |---|---:|---:|---:|
-| 1e10 | 0.120s | 0.137s | 0.88x |
-| 1e11 | 1.521s | 1.800s | 0.84x |
-| 1e12 | 18.728s | 21.482s | 0.87x |
-| 1e13 | 234.613s | 251.793s | 0.93x |
+| 1e10 | 0.097s | 0.117s | 0.83x |
+| 1e11 | 1.275s | 1.530s | 0.83x |
+| 1e12 | 16.237s | 18.893s | 0.86x |
+| 1e13 | 208.478s | 226.298s | 0.92x |
 | 1e14 | 2774.358s | 2875.790s | 0.96x |
 | 1e15 | 31305.756s | 32500.682s | 0.96x |
 
@@ -140,11 +140,11 @@ At the top of the 64-bit range, counting only the last numbers below 18446744004
 
 | window | eratostenes | primesieve | ratio |
 |---|---:|---:|---:|
-| 1e9 | 1.706s | 2.172s | 0.79x |
-| 1e10 | 2.457s | 3.659s | 0.67x |
-| 1e11 | 9.648s | 11.754s | 0.82x |
-| 1e12 | 66.122s | 77.517s | 0.85x |
-| 1e13 | 612.648s | 717.515s | 0.85x |
+| 1e9 | 1.777s | 2.071s | 0.86x |
+| 1e10 | 2.617s | 3.598s | 0.73x |
+| 1e11 | 9.554s | 12.266s | 0.78x |
+| 1e12 | 66.965s | 80.731s | 0.83x |
+| 1e13 | 622.620s | 744.640s | 0.84x |
 
 For more machines and results, see: [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
