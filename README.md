@@ -133,8 +133,8 @@ What this project is built from, one term each — follow the link for the conce
 | 1e11 | 1.275s | 1.530s | 0.83x |
 | 1e12 | 16.237s | 18.893s | 0.86x |
 | 1e13 | 208.478s | 226.298s | 0.92x |
-| 1e14 | 2774.358s | 2875.790s | 0.96x |
-| 1e15 | 31305.756s | 32500.682s | 0.96x |
+| 1e14 | 2565.970s | 2722.550s | 0.94x |
+| 1e15 | 29729.598s | 32355.391s | 0.92x |
 
 At the top of the 64-bit range, counting only the last numbers below 18446744004990074879 = 2^64 − 2^36 − 1, the largest N eratostenes takes (`make benchmark-tails`):
 
