@@ -73,7 +73,7 @@ run() {
     FNR <= 30 { head[FNR] = $0; nhead = FNR }
     /^# Samples:/ { e = $NF; gsub(/\047/, "", e); e = norm(e); cur = (e in role) ? role[e] : ""; next }
     /^ +[0-9.]+%/ && cur != "" {
-        t = $0 ~ /med64/ ? "med64" : $0 ~ /cross_off_medium/ ? "medium" : $0 ~ /cross_off</ ? "small" : \
+        t = $0 ~ /med64/ ? "med64" : $0 ~ /cross_off_medium/ ? "medium" : $0 ~ /cross_turns_class|cross_off_turns/ ? "small" : \
             $0 ~ /Presieve/ ? "presieve" : $0 ~ /process_big|SparseTier/ ? "sparse" : "other"
         sh[cur, t] += $1 / 100
     }

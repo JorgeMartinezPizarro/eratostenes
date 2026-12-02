@@ -37,7 +37,8 @@ constexpr uint8_t M(int pr, int j) { return static_cast<uint8_t>(1u << WHEEL_POS
 // with qp = p / 30, pr the residue class and j / w the pending hit's
 // multiplier phase. pos, relative to the current segment's first byte: for
 // med64 the pending hit's byte position; for the small tier the base of
-// that hit's multiplier cycle (see cross_off), a signed value stored as its
+// the prime's next turn (cross_off_turns), or right after activation the
+// base of the first hit's cycle (small_state), a signed value stored as its
 // low 32 bits. qp < 2^26 (p < ~2e9) is checked by SegmentSieve's constructor.
 struct DenseState {
     uint32_t qw;
@@ -47,7 +48,7 @@ struct DenseState {
 constexpr uint64_t QP_LIMIT = uint64_t{1} << 26;
 
 // Byte offset of the phase-j hit from its cycle base, for a prime of class
-// pr with qp = p / 30 (the o_j of cross_off, at run time).
+// pr with qp = p / 30 (the o_j of cross_off_turns, at run time).
 inline uint64_t small_offset(uint64_t qp, uint64_t pr, uint64_t j) {
     return qp * (R[j] - 1) + R[pr] * R[j] / 30;
 }
@@ -70,117 +71,19 @@ inline DenseState small_state(uint64_t p, uint64_t start_val, uint64_t k_low) {
     return {static_cast<uint32_t>((qp << 6) | (pr << 3) | j), static_cast<uint32_t>(pos - small_offset(qp, pr, j))};
 }
 
-// cross_off's result, returned in two registers: the cycle base b and the
-// phase j of the first hit at or past `end`.
-struct SmallPending {
-    uint64_t b;
-    uint64_t j;
-};
-
-// The base-prime sieve's kernel (base_sieve.hpp; the segment's small tier
-// was this until 2026-12-01, now cross_off_turns): crosses off p = 30*qp +
-// R[PR] in s[0, end), from the pending hit at phase j of the cycle based at
-// byte b, with nothing written at or past `end`; returns the first hit at or
-// past `end` the same way. The phase-j hit is at b + o_j, o_j = qp*(R[j]-1) +
-// C(PR, j), and R[j] - 1 = 0, 6, 10, 12, 16, 18, 22, 28 for every class: three
-// bases moving by p per cycle (q = s + b, q + 6qp, q + 10qp) and two fixed
-// indices (6qp, 12qp) reach all 8 hits as base + index + constant, one `or`
-// each -- the address registers GCC's own strength reduction picks for this
-// loop, written out so the entry can share them. When the rest of the entry
-// cycle lies before `end` (the usual case: p is a fraction of the
-// sub-block), the switch enters the unrolled loop itself at phase j (Duff's
-// device); otherwise a checked chain returns within that cycle. After the
-// loop a checked chain leaves at `end`.
-//
-// The state is the cycle base, not the hit's byte, so no o_j is ever looked
-// up by phase; b may be "negative" (wrapped) when the pending hit is early in
-// its cycle, and is only ever used in sums, exact mod 2^64. Inlined into
-// cross_off_class's loop over a class's primes: no call per prime. Most small
-// primes cross a sub-block in a few cycles, so the entry and exit are a large
-// share of the tier: docs/RESEARCH.md#small-tier-the-cycle-base-as-state-the-kernel-inlined-a-check-free-entry-cycle-kept-2026-11-16.
-template <int PR>
-__attribute__((always_inline)) inline SmallPending cross_off(uint8_t* s, uint64_t end, uint64_t qp, uint64_t b, uint64_t j) {
-    const uint64_t p = 30 * qp + R[PR];
-    const uint64_t q6 = qp * 6, q12 = qp * 12;
-    const uint64_t o7 = qp * 28 + C(PR, 7);
-    const uintptr_t sa = reinterpret_cast<uintptr_t>(s);
-    const uintptr_t se = sa + end;
-    uintptr_t q = sa + b, a6 = q + q6, a10 = q + qp * 10;
-#define ERAT_A0 (q + C(PR, 0))
-#define ERAT_A1 (a6 + C(PR, 1))
-#define ERAT_A2 (a10 + C(PR, 2))
-#define ERAT_A3 (a6 + q6 + C(PR, 3))
-#define ERAT_A4 (a10 + q6 + C(PR, 4))
-#define ERAT_A5 (a6 + q12 + C(PR, 5))
-#define ERAT_A6 (a10 + q12 + C(PR, 6))
-#define ERAT_A7 (q + o7)
-#define ERAT_MARK(J) *reinterpret_cast<uint8_t*>(ERAT_A##J) |= M(PR, J)
-#define ERAT_CHK(J) \
-    if (ERAT_A##J >= se) return {q - sa, J}; \
-    ERAT_MARK(J);
-
-    // q < lim: hit 7 of the cycle based at q is before `end`. No wrap: s is
-    // far from 0 and every base within a cycle of the range.
-    const uintptr_t lim = se - o7;
-    if (q < lim) [[likely]] {
-        switch (j) {
-            default: __builtin_unreachable();
-            for (;;) {
-                case 0: ERAT_MARK(0); [[fallthrough]];
-                case 1: ERAT_MARK(1); [[fallthrough]];
-                case 2: ERAT_MARK(2); [[fallthrough]];
-                case 3: ERAT_MARK(3); [[fallthrough]];
-                case 4: ERAT_MARK(4); [[fallthrough]];
-                case 5: ERAT_MARK(5); [[fallthrough]];
-                case 6: ERAT_MARK(6); [[fallthrough]];
-                case 7: ERAT_MARK(7);
-                q += p;
-                a6 += p;
-                a10 += p;
-                if (q >= lim) break;
-            }
-        }
-    } else {
-        // Hit 7 is past `end`, so this chain returns before its end.
-        switch (j) {
-            case 0: ERAT_CHK(0) [[fallthrough]];
-            case 1: ERAT_CHK(1) [[fallthrough]];
-            case 2: ERAT_CHK(2) [[fallthrough]];
-            case 3: ERAT_CHK(3) [[fallthrough]];
-            case 4: ERAT_CHK(4) [[fallthrough]];
-            case 5: ERAT_CHK(5) [[fallthrough]];
-            case 6: ERAT_CHK(6) [[fallthrough]];
-            case 7: return {q - sa, 7};
-            default: __builtin_unreachable();
-        }
-    }
-    ERAT_CHK(0)
-    ERAT_CHK(1)
-    ERAT_CHK(2)
-    ERAT_CHK(3)
-    ERAT_CHK(4)
-    ERAT_CHK(5)
-    ERAT_CHK(6)
-#undef ERAT_CHK
-#undef ERAT_MARK
-#undef ERAT_A0
-#undef ERAT_A1
-#undef ERAT_A2
-#undef ERAT_A3
-#undef ERAT_A4
-#undef ERAT_A5
-#undef ERAT_A6
-#undef ERAT_A7
-    return {q - sa, 7}; // hit 7 is past `end` from the loop exit
-}
-
-// Small tier (SegmentSieve::sieve_small): crosses off p = 30*qp + R[PR] by
+// Small tier (SegmentSieve::sieve_small) and the base-prime sieve
+// (sieve_base_primes): crosses off p = 30*qp + R[PR] by
 // whole turns of the mod-30 wheel from the cycle base b (its phase-0 hit)
-// while b < end, the 8 hits of a turn with one bounds check and the same
-// addressing as cross_off's loop, no entry switch and no exit chain; the
-// last turn's hits past `end` land in the next sub-block or the spill area
-// after the segment (hit 7 is less than p bytes past its base). Returns the
-// first base at or past `end`. primesieve 13.0's aligned loop
+// while b < end, the 8 hits of a turn with one bounds check, no entry
+// switch and no exit chain. The phase-j hit is at b + o_j, o_j = qp*(R[j]-1)
+// + C(PR, j), and R[j] - 1 = 0, 6, 10, 12, 16, 18, 22, 28 for every class:
+// three bases moving by p per turn (q = s + b, q + 6qp, q + 10qp) and two
+// fixed indices (6qp, 12qp) reach all 8 hits as base + index + constant,
+// one `or` each -- the address registers GCC's own strength reduction picks
+// for this loop. The last turn's hits past `end` land in the next
+// sub-block or window, or in the spill area after the segment or window (hit
+// 7 is less than p bytes past its base). Returns the first base at or past
+// `end`. primesieve 13.0's aligned loop
 // (Mod30Wheel.hpp, crossOffAligned).
 template <int PR>
 __attribute__((always_inline)) inline uint64_t cross_off_turns(uint8_t* s, uint64_t end, uint64_t qp, uint64_t b) {
@@ -206,9 +109,10 @@ __attribute__((always_inline)) inline uint64_t cross_off_turns(uint8_t* s, uint6
     return q - sa;
 }
 
-// Small tier: every state in [first, last) -- all of residue class PR -- by
-// whole turns over s[0, end) (cross_off_turns), pos the next turn's base,
-// rebased by `rebase` bytes on the segment's last sub-block. One list per
+// Small tier and base-prime sieve: every state in [first, last) -- all of
+// residue class PR -- by whole turns over s[0, end) (cross_off_turns), pos
+// the next turn's base, rebased by `rebase` bytes on the last pass over a
+// segment or window. One list per
 // class, so PR is a template parameter, not a switch per prime.
 template <int PR>
 __attribute__((noinline)) void cross_turns_class(uint8_t* s, uint64_t end, DenseState* first, DenseState* last,
@@ -217,7 +121,9 @@ __attribute__((noinline)) void cross_turns_class(uint8_t* s, uint64_t end, Dense
         st->pos = static_cast<uint32_t>(cross_off_turns<PR>(s, end, st->qw >> 6, st->pos) - rebase);
 }
 
-// med64 tier: same contract as cross_off, EratMedium's loop shape -- a
+// med64 tier: crosses off s[0, end) from the pending hit (byte i_io, phase
+// w_io) and returns the first hit at or past `end` the same way, with
+// EratMedium's loop shape -- a
 // switch into a for (;;) with one running byte index and one bounds check
 // per hit, so a call leaves at a single loop exit. Steps on the mod-210
 // multiplier wheel (w = 0..47, M210[w]): multipliers divisible by 7 are
@@ -265,24 +171,6 @@ __attribute__((always_inline)) inline void cross_off_checked210(uint8_t* s, uint
 done:
     i_io = i;
     w_io = w;
-}
-
-// Runs every state in [first, last) -- all of residue class PR -- over
-// s[0, end), then rebases each pending cycle base by `rebase` bytes (the
-// segment's byte width on its last pass over a segment, 0 otherwise). One
-// list per class (sieve_base_primes's) so the class dispatch happens
-// once per list, not as an unpredictable switch per prime. Out of line,
-// with cross_off inlined into it.
-template <int PR>
-__attribute__((noinline)) void cross_off_class(uint8_t* s, uint64_t end, DenseState* first, DenseState* last, uint64_t rebase) {
-    for (DenseState* st = first; st != last; ++st) {
-        const uint64_t qw = st->qw;
-        // The base is signed (small_state): sign-extended from its 32 bits.
-        const auto b = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(st->pos)));
-        const SmallPending r = cross_off<PR>(s, end, qw >> 6, b, qw & 7);
-        st->qw = static_cast<uint32_t>((qw & ~uint64_t{7}) | r.j);
-        st->pos = static_cast<uint32_t>(r.b - rebase);
-    }
 }
 
 // Medium tier: primes with a few hits per segment, too few to pay the

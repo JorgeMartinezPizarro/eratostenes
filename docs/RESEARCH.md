@@ -122,6 +122,9 @@ What is in the code today, by the day it went in:
   its last turn spilling into the next sub-block, cut at the whole sub-block (primesieve 13.0's overflow
   area): -8..-18% at 1e11-1e13 and -5..-8% at the 1e15 tails on five machines (server -11..-16% wall).
 
+- **2026-12-02**: the base-prime sieve [by whole turns too](#the-base-prime-sieve-by-whole-mod-30-turns-in-64-kib-windows-kept-2026-12-02),
+  in 64 KiB windows: -43% / -23% at 2^32 on 1 / 12 threads, -6.4% wall on the last 1e9 below the 64-bit
+  ceiling, -20% on the last 1e4 on one thread; full counts unchanged.
 ## Contents
 
 - [Small and med64 tiers](#small-and-med64-tiers)
@@ -652,7 +655,8 @@ cutoff is a/b of the half-L1d sub-block (`--tune small`, 1/4 by default):
 
 Kept as the only small tier, cut at the whole sub-block (the whole L1d with one thread per core) and
 at most the segment; `--tune small=a/b` takes a/b of it. It replaces the 1/4 cutoff, the small-L2 rule
-(1/2) and the E-core rule (1/1). The checked kernel (`cross_off`) stays for the base-prime sieve.
+(1/2) and the E-core rule (1/1). The checked kernel (`cross_off`) stayed for the base-prime sieve until
+that went by whole turns too (next entry).
 
 The same in med64 (`ERA_M64A`, tried, removed): med64 primes up to half the segment by whole mod-30 turns
 with the spill after the segment, merged after the fills. Instructions -10..-20%, cycles +0.7..+8% on
@@ -668,6 +672,37 @@ residue class. A prime is a byte position stepped through the 48 mod-210 multipl
 one packed `PACK210[PR][w]` word, its state is struct-of-arrays (`dyn = (pos << 6) | w`, `qp`
 as 1-byte deltas) with gated `prefetchnta`. Cost: 22 instructions per prime visit, 13 per hit;
 bound by each prime's loop-exit mispredict and the pos -> table -> pos chain, not by hits.
+
+### The base-prime sieve by whole mod-30 turns, in 64 KiB windows (kept, 2026-12-02)
+
+`sieve_base_primes` crossed off the primes 167..isqrt(limit) (up to 65,536) with the checked kernel
+(`cross_off`, the small tier's before 2026-12-01) in
+32 KiB windows; at the 64-bit ceiling that kernel is ~3.1G cycles per run whatever the window: 48% of the
+last 1e4 below 2^64 - 2^36, 12% of the last 1e9, 6% of the last 1e10, nothing from 1e11 up. The variant
+crosses them by whole turns (`cross_turns_class`) in 64 KiB windows: the primes up to 32 KiB a
+half-window at a time, the rest over the whole window; a turn's spill lands in the next half or in a
+64 KiB area that the next window ORs in after its presieve fill. A prime whose turn lies wholly inside
+the thread's part starts at that turn's base (the hits before its square are p*m with m < p, composite
+anyway); one whose turn began before the part finishes it in the first window. The last window's spill
+is dropped: the next part starts every prime from its own first hit. Bitmaps identical (hash of every
+word) for 11 limits from 7 to 2^32 at 1, 3 and 12 threads; `make test` passes.
+
+Dev PC, the base sieve alone (median of 5 calls, 3 interleaved rounds): limit 2^32 0.572 -> 0.325 s on one
+thread (-43%), 0.19 -> 0.14 s on 6, 0.159 -> 0.122 s on 12 (the rank index and the odd sieve are serial);
+limit 1e9 (N = 1e18) 0.089 -> 0.057 s on one, 0.024 -> 0.020 s on 12. End to end, 5 interleaved rounds,
+against the current code:
+
+| window | threads | wall | cycles |
+|---|---|---:|---:|
+| last 1e4 below the ceiling | 12 (5, memory cap) | -1.0% (3/5) | -15.4% |
+| last 1e9 below the ceiling | 12 (5) | -6.4% (4/5) | -4.9% |
+| last 1e10 below the ceiling | 12 (5) | -1.1% (3/5) | -2.7% |
+| last 1e4 below the ceiling | 1 | -20.1% (5/5) | -19.6% |
+| last 1e4 below 1e18 | 12 | -2.9% (4/5) | -7.1% |
+
+Full counts tie (5 interleaved rounds, dev PC: 1e9-1e12 at 12 threads and 1e10-1e11 at one, -0.6..+0.6%
+wall). Kept as the only base sieve (first as `ERA_BASE_ALIGN`); the checked kernel is gone. The
+i5-13500 (20 threads, no memory cap) is unmeasured.
 
 ### `cross_off_medium`: 4-way interleaved stepping (tried, reverted)
 

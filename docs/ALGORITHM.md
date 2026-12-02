@@ -17,10 +17,11 @@ whose multiples can possibly need marking. `sqrt(N)` is small next to N but not
 tiny at the top of the range (`sqrt(1e18) = 1e9`, 50.8M primes). Its output is a
 **bitmap on the wheel** (`BasePrimes`): bit k set when `wheel_number(k)` (§2) is
 prime -- 33 MB at 1e18, against 406 MB as a list of `uint64_t`. It is sieved
-straight into that bitmap with the main sieve's own pieces, in 32 KiB windows split
-over the threads: the presieve fill (§3) marks the multiples of 7..163, then a
-checked mod-30 kernel (`erat_small.hpp::cross_off`) crosses off the primes from 167 to `N^(1/4)` (at most
-65,536, from a tiny odd sieve). A small rank index gives `pi(x)` for any x in a few
+straight into that bitmap with the main sieve's own pieces, in 64 KiB windows split
+over the threads: the presieve fill (§3) marks the multiples of 7..163, then the
+small tier's whole-turn kernel (§6) crosses off the primes from 167 to `N^(1/4)` (at
+most 65,536, from a tiny odd sieve), those up to 32 KiB a half-window at a time, each
+turn's last hits spilling into the next half or window. A small rank index gives `pi(x)` for any x in a few
 popcounts. The dense tiers (§6) take their few hundred thousand primes out of the
 bitmap as lists; the sparse tier is just a run of the bitmap, walked bit by bit.
 

@@ -1,7 +1,7 @@
 #pragma once
 // The base primes up to sqrt(N), kept as a bitmap on the wheel (BasePrimes),
 // sieved straight into that bitmap with the main sieve's own pieces: the
-// pre-sieve pattern and the small tier's byte-marking kernels.
+// pre-sieve pattern and the small tier's whole-turn kernel.
 
 #include <algorithm>
 #include <cmath>
@@ -100,18 +100,24 @@ struct BasePrimes {
     }
 };
 
-// Wheel indices per window of sieve_base_primes: 32 KiB of bitmap (~1M
-// numbers), an L1d-sized slice like the small tier's sub-block.
-constexpr uint64_t BASE_SIEVE_WINDOW_K = 32 * 1024 * 8;
+// sieve_base_primes's window: 64 KiB of bitmap (~2M numbers), at least the
+// largest crossing-off prime (65,536 bytes of turn), crossed off in halves of
+// 32 KiB, an L1d-sized slice like the small tier's sub-block.
+constexpr uint64_t BASE_WINDOW_BYTES = 64 * 1024;
+constexpr uint64_t BASE_HALF_BYTES = BASE_WINDOW_BYTES / 2;
 
 // The base primes up to limit, sieved into the wheel bitmap itself, one
-// 32 KiB window at a time: the pre-sieve fill marks the multiples of 7..163
-// (and leaves those primes themselves alone, see Presieve::self_k), then the
-// checked mod-30 kernel (erat_small.hpp::cross_off_class) crosses off every
-// prime from 167 to isqrt(limit) (at most 65,536 for any 64-bit N) from its
-// square up, and each word goes into the bitmap inverted (set bit = prime).
-// The windows are split into up to `threads` contiguous parts of whole words,
-// sieved in parallel.
+// 64 KiB window at a time: the pre-sieve fill marks the multiples of 7..163
+// (and leaves those primes themselves alone, see Presieve::self_k), then every
+// prime from 167 to isqrt(limit) (at most 65,536 for any 64-bit N) is crossed
+// off by whole mod-30 turns (erat::cross_turns_class), the primes up to 32 KiB
+// a half-window at a time and the rest over the whole window, and each word
+// goes into the bitmap inverted (set bit = prime). A turn's last hits land in
+// the next half or in a spill area after the window, which the next window
+// ORs in after its fill. The windows are split into up to `threads`
+// contiguous parts, sieved in parallel; a part's last spill is dropped, since
+// the next part starts every prime from its own first hit. See
+// docs/RESEARCH.md#the-base-prime-sieve-by-whole-mod-30-turns-in-64-kib-windows-kept-2026-12-02.
 inline BasePrimes sieve_base_primes(uint64_t limit, const Presieve& presieve, unsigned threads = 1) {
     BasePrimes b;
     b.limit = limit;
@@ -135,33 +141,69 @@ inline BasePrimes sieve_base_primes(uint64_t limit, const Presieve& presieve, un
         }
 
         const uint64_t total_k = b.bits.size() * 64;
-        const uint64_t windows = (total_k + BASE_SIEVE_WINDOW_K - 1) / BASE_SIEVE_WINDOW_K;
+        constexpr uint64_t WK = BASE_WINDOW_BYTES * 8;
+        const uint64_t windows = (total_k + WK - 1) / WK;
         const uint64_t parts = std::clamp<uint64_t>(windows / 4, 1, std::max(1u, threads));
         auto run = [&](uint64_t t) {
-            const uint64_t k_lo = windows * t / parts * BASE_SIEVE_WINDOW_K;
-            const uint64_t k_hi = std::min(total_k, windows * (t + 1) / parts * BASE_SIEVE_WINDOW_K);
-            // Each crossing-off prime's first hit at or past the part's start,
-            // by residue class.
-            std::vector<erat::DenseState> st[8];
+            const uint64_t k_lo = windows * t / parts * WK;
+            const uint64_t k_hi = std::min(total_k, windows * (t + 1) / parts * WK);
+            // Each prime's first hit at or past the part's start (and its
+            // square). A turn wholly inside the part starts at its base: the
+            // hits before the first one are multiples p*m with m < p, composite
+            // all the same. A turn that began before the part is finished in
+            // the first window (pend), then aligned.
+            std::vector<erat::DenseState> lo[8], hi[8], pend;
             const uint64_t low_n = wheel_number(k_lo);
             for (uint64_t p : sp) {
                 const erat::DenseState d = erat::small_state(p, std::max(p * p, low_n), k_lo);
-                st[(d.qw >> 3) & 7].push_back(d);
+                const uint64_t qp = d.qw >> 6, pr = (d.qw >> 3) & 7;
+                const int64_t base = static_cast<int32_t>(d.pos);
+                if (base < 0) { pend.push_back(d); continue; }
+                (p <= BASE_HALF_BYTES ? lo : hi)[pr].push_back(
+                    {static_cast<uint32_t>((qp << 6) | (pr << 3)), static_cast<uint32_t>(base)});
             }
-            std::vector<uint64_t> win(BASE_SIEVE_WINDOW_K / 64);
+            constexpr uint64_t W = BASE_WINDOW_BYTES;
+            std::vector<uint64_t> win(2 * W / 8, 0); // the window, then its spill area
             uint8_t* const s = reinterpret_cast<uint8_t*>(win.data());
-            for (uint64_t k = k_lo; k < k_hi; k += BASE_SIEVE_WINDOW_K) {
-                const uint64_t count = std::min(BASE_SIEVE_WINDOW_K, k_hi - k); // a multiple of 64
+            for (uint64_t k = k_lo; k < k_hi; k += WK) {
+                const uint64_t count = std::min(WK, k_hi - k); // a multiple of 64
                 const uint64_t bytes = count / 8;
                 presieve.fill(win.data(), k, count);
-                erat::cross_off_class<0>(s, bytes, st[0].data(), st[0].data() + st[0].size(), bytes);
-                erat::cross_off_class<1>(s, bytes, st[1].data(), st[1].data() + st[1].size(), bytes);
-                erat::cross_off_class<2>(s, bytes, st[2].data(), st[2].data() + st[2].size(), bytes);
-                erat::cross_off_class<3>(s, bytes, st[3].data(), st[3].data() + st[3].size(), bytes);
-                erat::cross_off_class<4>(s, bytes, st[4].data(), st[4].data() + st[4].size(), bytes);
-                erat::cross_off_class<5>(s, bytes, st[5].data(), st[5].data() + st[5].size(), bytes);
-                erat::cross_off_class<6>(s, bytes, st[6].data(), st[6].data() + st[6].size(), bytes);
-                erat::cross_off_class<7>(s, bytes, st[7].data(), st[7].data() + st[7].size(), bytes);
+                if (k != k_lo)
+                    for (uint64_t w = 0; w < bytes / 8; ++w) win[w] |= win[W / 8 + w]; // the previous window's spill
+                std::memset(s + W, 0, W);
+                if (k == k_lo) {
+                    for (const erat::DenseState& d : pend) {
+                        const uint64_t qp = d.qw >> 6, pr = (d.qw >> 3) & 7, j = d.qw & 7;
+                        uint64_t base = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(d.pos)));
+                        for (uint64_t h = j; h < 8; ++h)
+                            s[base + erat::small_offset(qp, pr, h)] |=
+                                static_cast<uint8_t>(1u << WHEEL_POS[WHEEL_R[pr] * WHEEL_R[h] % WHEEL_MOD]);
+                        base += 30 * qp + WHEEL_R[pr];
+                        (30 * qp + WHEEL_R[pr] <= BASE_HALF_BYTES ? lo : hi)[pr].push_back(
+                            {static_cast<uint32_t>((qp << 6) | (pr << 3)), static_cast<uint32_t>(base)});
+                    }
+                }
+                for (uint64_t h = 0; h < bytes; h += BASE_HALF_BYTES) {
+                    const uint64_t e = std::min(h + BASE_HALF_BYTES, bytes);
+                    const uint64_t rb = e == bytes ? bytes : 0;
+                    erat::cross_turns_class<0>(s, e, lo[0].data(), lo[0].data() + lo[0].size(), rb);
+                    erat::cross_turns_class<1>(s, e, lo[1].data(), lo[1].data() + lo[1].size(), rb);
+                    erat::cross_turns_class<2>(s, e, lo[2].data(), lo[2].data() + lo[2].size(), rb);
+                    erat::cross_turns_class<3>(s, e, lo[3].data(), lo[3].data() + lo[3].size(), rb);
+                    erat::cross_turns_class<4>(s, e, lo[4].data(), lo[4].data() + lo[4].size(), rb);
+                    erat::cross_turns_class<5>(s, e, lo[5].data(), lo[5].data() + lo[5].size(), rb);
+                    erat::cross_turns_class<6>(s, e, lo[6].data(), lo[6].data() + lo[6].size(), rb);
+                    erat::cross_turns_class<7>(s, e, lo[7].data(), lo[7].data() + lo[7].size(), rb);
+                }
+                erat::cross_turns_class<0>(s, bytes, hi[0].data(), hi[0].data() + hi[0].size(), bytes);
+                erat::cross_turns_class<1>(s, bytes, hi[1].data(), hi[1].data() + hi[1].size(), bytes);
+                erat::cross_turns_class<2>(s, bytes, hi[2].data(), hi[2].data() + hi[2].size(), bytes);
+                erat::cross_turns_class<3>(s, bytes, hi[3].data(), hi[3].data() + hi[3].size(), bytes);
+                erat::cross_turns_class<4>(s, bytes, hi[4].data(), hi[4].data() + hi[4].size(), bytes);
+                erat::cross_turns_class<5>(s, bytes, hi[5].data(), hi[5].data() + hi[5].size(), bytes);
+                erat::cross_turns_class<6>(s, bytes, hi[6].data(), hi[6].data() + hi[6].size(), bytes);
+                erat::cross_turns_class<7>(s, bytes, hi[7].data(), hi[7].data() + hi[7].size(), bytes);
                 if (k == 0) win[0] |= 1; // the number 1
                 uint64_t* const out = b.bits.data() + k / 64;
                 for (uint64_t w = 0; w < count / 64; ++w) out[w] = ~win[w];
