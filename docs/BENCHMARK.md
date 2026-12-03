@@ -2,6 +2,26 @@
 
 `eratostenes` against [primesieve](https://github.com/kimwalisch/primesieve), one section per machine, newest CPU first: the count table (`make benchmark`, pi(N)) and the tails table (`make benchmark-tails`, the last 1e11 numbers below each N), same thread count for both programs. Ratio = eratostenes / primesieve: below 1 means eratostenes is faster. Each time is the mean of REPS interleaved pairs (eratostenes, primesieve, eratostenes, ...).
 
+## Intel Core Ultra 7 255HX
+
+Intel Core Ultra 7 255HX (Arrow Lake, 2025), 32 GB. 20 threads (1 per core); L1d 768 KiB (20 instances); L2 36 MiB (11 instances); L3 36 MiB.
+
+| N | eratostenes | primesieve | ratio |
+|---|---:|---:|---:|
+| 1e10 | 0.067s | 0.063s | 1.06x |
+| 1e11 | 0.805s | 0.828s | 0.97x |
+| 1e12 | 10.023s | 10.271s | 0.98x |
+| 1e13 | 120.935s | 128.418s | 0.94x |
+
+| N | eratostenes | primesieve | ratio |
+|---|---:|---:|---:|
+| 1e13 | 1.340s | 1.441s | 0.93x |
+| 1e14 | 1.782s | 1.846s | 0.97x |
+| 1e15 | 2.043s | 2.295s | 0.89x |
+| 1e16 | 2.482s | 2.868s | 0.87x |
+| 1e17 | 3.094s | 3.800s | 0.81x |
+| 1e18 | 4.460s | 5.417s | 0.82x |
+
 ## Intel Core i5-13500
 
 Intel Core i5-13500 (Raptor Lake, 2023), 64 GB. 20 threads (2 per core); L1d 544 KiB (14 instances); L2 11.5 MiB (8 instances); L3 24 MiB.

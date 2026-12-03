@@ -329,15 +329,18 @@ overrides for when detection can't be trusted) rather than a fixed guess:
   is keeping its marks inside L1, and the other half is the hyperthread sibling's
   share. When no more threads run than physical cores with the largest L1d
   (VMs without SMT, `-t` below the core count), each thread has the L1d to
-  itself and the sub-block takes all of it, and the small/med64 cutoff with it. `--tune subblock=a/b` sets it to a/b of the L1d for
-  sweeps.
+  itself and the sub-block takes all of it, and the small/med64 cutoff with it
+  -- on a hybrid, all of the smallest L1d (an E-core's), since a lone thread
+  still lands on E-cores now and then. `--tune subblock=a/b` sets it to a/b of
+  the L1d for sweeps.
 
 On a hybrid CPU (P-cores and E-cores with different caches) both are still
 applied **uniformly to every thread** -- threads migrate between core types at
 runtime, so sizing per thread by where it started isn't reliable. The segment uses
-the *smallest* per-CPU L2 share (L2 size / CPUs sharing it); the sub-block uses the
-*largest* L1d. Both choices were measured on the i5-13500 (the P-core L1d wins by
-2%, the P-core L2 loses by 1.5%). See
+the *smallest* per-CPU L2 share (L2 size / CPUs sharing it); the sub-block uses half
+the *largest* L1d (with one thread per core, the whole *smallest* one). Both halves
+were measured on the i5-13500 (the P-core L1d wins by 2%, the P-core L2 loses by
+1.5%), the one-per-core case on the i5-1235U. See
 [RESEARCH.md](RESEARCH.md#cache-topology-sizing-per-cpu-minimum-step-kept) and the
 entries on each half-size margin.
 

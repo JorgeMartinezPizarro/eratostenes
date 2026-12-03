@@ -34,7 +34,7 @@ static_assert(MAX_SEGMENT_WIDTH / 30 * 8 == MAX_SEG_K_WIDTH, "-s's bound is the 
 struct SieveConfig {
     // Slice the small dense tier is crossed off in (SegmentSieve): half the
     // detected L1d, the same for every thread, or the whole L1d when every
-    // thread has a core to itself.
+    // thread has a core to itself (the smallest core's on a hybrid).
     uint64_t sub_block_bytes = 32 * 1024;
     // Medium-tier prefetchnta (erat_small.hpp::cross_off_medium) is on for a
     // tier set with at least this many medium primes (see plan_sieve).
@@ -79,6 +79,9 @@ struct SievePlan {
     TierSet wide, narrow;        // narrow: unused unless narrow_k_end > 0
     uint64_t narrow_k_end = 0;   // chunks with high <= this use `narrow`
     unsigned l1_big_cores = 0;   // physical cores with the largest L1d (0: unknown)
+    // The sub-block with one thread per core: twice the default, at most the
+    // smallest per-CPU L1d (a hybrid's E-cores; see plan_sieve).
+    uint64_t sub_block_whole_bytes = 0;
 
     // For the startup log: what the topology said and which rules fired.
     uint64_t sparse_num = 1, sparse_den = 1, sparse_den_auto = 1;
@@ -87,6 +90,7 @@ struct SievePlan {
     bool half_l2_few_primes = false; // base at half the whole-L2 width: one per core, few base primes
     bool whole_l2_base = false;
     bool sub_block_whole_l1d = false;
+    bool sub_block_min_l1d = false;  // ... capped at the smallest L1d (hybrid)
     bool sub_block_tuned = false;    // --tune subblock: neither rule applies
     uint64_t base_count = 0;
     uint64_t seg_l1_capped_k = 0, seg_uncapped_k = 0, seg_unrounded_k = 0; // widths before a cap / fixup
@@ -98,7 +102,10 @@ struct SievePlan {
     // -t: the sub-block grows to the whole L1d when the threads that
     // actually run fit one per core with the largest L1d (see plan_sieve).
     void finish_threads(unsigned actual_threads) {
-        if (!sub_block_tuned && l1_big_cores && actual_threads <= l1_big_cores) { cfg.sub_block_bytes *= 2; sub_block_whole_l1d = true; }
+        if (!sub_block_tuned && l1_big_cores && actual_threads <= l1_big_cores) {
+            cfg.sub_block_bytes = sub_block_whole_bytes;
+            sub_block_whole_l1d = true;
+        }
     }
 };
 
@@ -182,9 +189,10 @@ inline SievePlan plan_sieve(const Options& opt, const BasePrimes& base, uint64_t
     uint64_t l1_max = l1_bytes ? l1_bytes : 32 * 1024; // largest per-core L1d (segment ceiling below)
 
     // Hybrid P-core/E-core correction: the detection above reads cpu0 only.
-    // The segment takes the smallest per-CPU L2 share, the sub-block the
-    // largest per-CPU L1d -- the same for every thread, since threads
-    // migrate between core types. See
+    // The segment takes the smallest per-CPU L2 share, the sub-block half
+    // the largest per-CPU L1d (with one thread per core, the smallest L1d)
+    // -- the same for every thread, since threads migrate between core
+    // types. See
     // docs/RESEARCH.md#cache-topology-sizing-per-cpu-minimum-step-kept.
     // Skipped when the user forced a value (-s, --l2-bytes, --l1-bytes) or
     // detection found nothing.
@@ -197,9 +205,13 @@ inline SievePlan plan_sieve(const Options& opt, const BasePrimes& base, uint64_t
     if (!opt.segment_width_set && !opt.l2_bytes_override && !topo.l2_share.empty() && topo.l2_share[0] &&
         min_l2_share < topo.l2_share[0])
         seg_k_width = seg_k_width_from_l2_bytes(min_l2_share);
+    P.sub_block_whole_bytes = cfg.sub_block_bytes * 2;
     if (!topo.l1_raw.empty() && topo.l1_raw[0]) {
-        uint64_t max_l1_raw = topo.l1_raw[0];
-        for (uint64_t s : topo.l1_raw) if (s > max_l1_raw) max_l1_raw = s;
+        uint64_t max_l1_raw = topo.l1_raw[0], min_l1_raw = topo.l1_raw[0];
+        for (uint64_t s : topo.l1_raw) {
+            if (s > max_l1_raw) max_l1_raw = s;
+            if (s && s < min_l1_raw) min_l1_raw = s;
+        }
         if (!opt.l1_bytes_override) {
             l1_max = max_l1_raw;
             if (max_l1_raw > topo.l1_raw[0]) cfg.sub_block_bytes = sub_block_from_l1_bytes(max_l1_raw);
@@ -215,6 +227,15 @@ inline SievePlan plan_sieve(const Options& opt, const BasePrimes& base, uint64_t
             if (topo.l1_raw[c] == max_l1_raw && topo.l1_sharers[c] > 0) big_cores += 1.0 / topo.l1_sharers[c];
         P.l1_big_cores = static_cast<unsigned>(big_cores + 0.5);
         // Applied in finish_threads, against the threads that actually run.
+        // On a hybrid the whole L1d is the smallest core's: Linux still
+        // moves a thread to an E-core now and then, and a P-core's L1d
+        // there overflows it. See
+        // docs/RESEARCH.md#sub-block-on-a-hybrid-the-smallest-l1d-with-one-thread-per-core-kept-2026-12-03.
+        P.sub_block_whole_bytes = cfg.sub_block_bytes * 2;
+        if (!opt.l1_bytes_override && min_l1_raw < max_l1_raw && min_l1_raw / 64 * 64 < P.sub_block_whole_bytes) {
+            P.sub_block_whole_bytes = std::max(cfg.sub_block_bytes, min_l1_raw / 64 * 64);
+            P.sub_block_min_l1d = true;
+        }
     }
     // --tune subblock=a/b: the sub-block as a/b of the largest L1d, in place
     // of both rules.
@@ -254,7 +275,7 @@ inline SievePlan plan_sieve(const Options& opt, const BasePrimes& base, uint64_t
     // sub-block; a turn's spill needs p <= the sub-block and the segment. See
     // docs/RESEARCH.md#small-tier-by-whole-mod-30-turns-the-spill-in-the-next-sub-block-the-cutoff-up-to-the-whole-sub-block-kept-2026-12-01.
     // --tune small=a/b takes a/b of it.
-    const uint64_t small_sub = !P.sub_block_tuned && one_per_core ? cfg.sub_block_bytes * 2 : cfg.sub_block_bytes;
+    const uint64_t small_sub = !P.sub_block_tuned && one_per_core ? P.sub_block_whole_bytes : cfg.sub_block_bytes;
     const uint64_t small_limit =
         opt.tune_small.den ? small_sub * opt.tune_small.num / opt.tune_small.den : small_sub;
     cfg.huge_arenas = opt.huge >= 0 ? opt.huge != 0 : one_per_core;
@@ -481,8 +502,8 @@ inline void print_plan(const SievePlan& P, const Options& opt, unsigned actual_t
                  P.wide.small.size(), static_cast<unsigned long long>(cfg.sub_block_bytes / 1024),
                  P.wide.med64.size(), P.wide.medium.size(), static_cast<size_t>(P.wide.sparse.size()));
     if (P.sub_block_whole_l1d)
-        std::fprintf(stderr, "  sub-block: whole L1d (%u threads <= %u cores with the largest L1d)\n",
-                     actual_threads, P.l1_big_cores);
+        std::fprintf(stderr, "  sub-block: whole L1d%s (%u threads <= %u cores with the largest L1d)\n",
+                     P.sub_block_min_l1d ? " of the smallest core" : "", actual_threads, P.l1_big_cores);
     if (P.sub_block_tuned)
         std::fprintf(stderr, "  sub-block: %llu/%llu of the L1d (--tune subblock)\n",
                      static_cast<unsigned long long>(opt.tune_subblock.num),

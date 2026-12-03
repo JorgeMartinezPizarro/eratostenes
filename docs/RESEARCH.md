@@ -125,6 +125,10 @@ What is in the code today, by the day it went in:
 - **2026-12-02**: the base-prime sieve [by whole turns too](#the-base-prime-sieve-by-whole-mod-30-turns-in-64-kib-windows-kept-2026-12-02),
   in 64 KiB windows: -43% / -23% at 2^32 on 1 / 12 threads, -6.4% wall on the last 1e9 below the 64-bit
   ceiling, -20% on the last 1e4 on one thread; full counts unchanged.
+
+- **2026-12-03**: on a hybrid the one-thread-per-core sub-block is [the smallest L1d](#sub-block-on-a-hybrid-the-smallest-l1d-with-one-thread-per-core-kept-2026-12-03):
+  a 48 KiB sub-block on a 32 KiB E-core ran 1.75x primesieve; i5-1235U `-t 1`/`-t 2` -2..-6% at
+  1e10-1e11, -43% pinned to an E-core; i5-13500 `-t 6` -3..-5% (mean); every all-thread run unchanged.
 ## Contents
 
 - [Small and med64 tiers](#small-and-med64-tiers)
@@ -1682,6 +1686,39 @@ overlapping), wall time on the hybrids. The L1 misses a smaller sub-block saves 
 calls (+1-5% instructions). Both rules stand: the whole L1d with a core per thread, half with
 SMT. On the hybrids cycles:u summed over P- and E-cores spread 6-21% between runs of one binary
 (it moves with where the threads land), against 0.6-3.8% in wall time.
+
+### Sub-block on a hybrid: the smallest L1d with one thread per core (kept, 2026-12-03)
+
+Why we looked: the Core Ultra 7 255HX (no SMT) nearly ties primesieve 13.0 at 1e10-1e12. The
+laptops at 1e10, one thread per core against all threads (hyperfine, ratio vs primesieve):
+i7-4770HQ 0.97x (`-t 4`) / 0.57x (`-t 8`), i7-620M 0.92x / 0.63x, i5-1235U 0.80x (`-t 10`) /
+0.76x (`-t 12`). On the Macs the all-thread lead is mostly primesieve slowing down with HT
+siblings (+84% / +52% wall going from one thread per core to all; eratostenes +8% / +4%).
+Without a sibling it is the single-thread race (`-t 1`, 4770HQ: 1.02x at 1e9, 1.07x at 4e9).
+
+The hybrid part: the whole-L1d rule took the largest L1d (48 KiB, P-cores), and Linux doesn't
+keep a lone thread on a P-core (a 1235U `-t 1` run at 1e9 took 0.177 s instead of ~0.06 s: an
+E-core). A 32 KiB E-core can't hold a 48 KiB sub-block. 4e9 `-t 1` pinned with taskset,
+hyperfine (15 runs), ms:
+
+| core | primesieve 13.0 | 48 KiB (old) | 32 KiB | 24 KiB |
+|---|---:|---:|---:|---:|
+| P (cpu0) | 213.2 | 245.6 | 227.8 | 239.9 |
+| E (cpu4) | 447.0 | 783.3 | 416.1 | 389.3 |
+
+Rule: with one thread per core, the sub-block is the smallest per-CPU L1d when the sizes
+differ (never below the half-L1d default); `--l1-bytes` and `--tune subblock` bypass it. On a
+48/32 KiB hybrid it is the same configuration as `--tune subblock=2/3`. A/B on the 1235U, 6
+interleaved pairs, wall: P-core `-t 1` 1e10 -5.9% (6/6), E-core -43.4% (6/6), unpinned `-t 1`
+1e10 -2.3% (5/6), 1e11 -4.7% (6/6), `-t 2` 1e11 -4.6% (6/6). The last 1e10 below 1e13 (`-t 1`
+-0.7%, `-t 2` +1.4%) and 1e15 (`-t 2` -0.5%) don't move (3/6, 2/6, 3/6 pairs). Non-hybrids and
+runs with more threads than P-cores keep their configuration (startup logs identical on both
+Macs at `-t 1/2/4` and on the 1235U at `-t 4`), so no BENCHMARK.md table changes. Under WSL the
+255HX reports 48 KiB on all 20 cores, so the rule can't see its E-cores; `--tune subblock=2/3`
+does it by hand there. i5-13500 at `-t 6` (one thread per P-core; `benchmark-ab`, old build vs
+`--tune subblock=2/3`, last 1e10 below N, 5 pairs, wall): 1e11 / 1e12 / 1e13 / 1e15 means -3.1 /
+-5.3 / -2.8 / -3.7%, medians -4.8 / +2.2 / -5.8 / -4.4%, 32 KiB lower in 17 of 20 sorted pairs;
+runs of 0.2-0.5 s, A spread 8-34%, so the direction is clear and the size is not.
 
 ### Segment ceiling: half the L2 per thread, within 16-32 x L1d (kept, 2026-10-02)
 
