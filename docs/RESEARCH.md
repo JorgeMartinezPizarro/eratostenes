@@ -132,6 +132,8 @@ What is in the code today, by the day it went in:
 
 - **2026-12-06**: the `.db` output, `nth_prime`, SQLite and zstd [removed](#output-gap-encoding-and-the-db-format):
   the project is the sieve alone (count and `--print`), with no dependency beyond a C++20 compiler.
+  Native Windows builds (MSYS2; Windows 7 with MinGW's msvcrt), and the [first AMD](#first-amd-zen-4c-the-lead-is-the-smt-siblings-measured-2026-12-06):
+  Zen 4c counts 0.88-0.91x with all threads, 1.09-1.25x with one per core.
 ## Contents
 
 - [Small and med64 tiers](#small-and-med64-tiers)
@@ -1779,6 +1781,49 @@ KiB (half its 1.5 MiB auto) -3.3% (3/3), 1 MiB -1.7%; the Xeon @ 2.80GHz a tie. 
 thread per core, no sparse tier, base primes <= 40K: the base is `min(L2 share, 32 x L1d) /
 2`, on any L2. `--l2-bytes` stands in for the share here, so test.sh forces both branches.
 
+### Windows native against WSL2 and Linux: the 255HX, the i5-11400F and the i5-3470 (measured, open, 2026-12-06)
+
+Same code, same primesieve 13.0, means of 3 interleaved pairs; WSL2 round of 2026-12-03 (12b37c2)
+against the native MSYS2 build (1dac576). Core Ultra 7 255HX, 20 threads, change native vs WSL:
+
+| | 1e10 | 1e11 | 1e12 | 1e13 | tail 1e13 | 1e14 | 1e15 | 1e16 | 1e17 | 1e18 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| eratostenes | -34.3% | -27.5% | -17.8% | -3.4% | -4.8% | -18.0% | -7.4% | -1.1% | +8.8% | +8.6% |
+| primesieve | -15.9% | -21.9% | -13.5% | -9.8% | -14.6% | -9.9% | -6.6% | -2.7% | -1.8% | -2.5% |
+
+WSL2 shows 20 P-cores (48 KiB L1d, 3 MiB L2), so it ran one thread per core: 48 KiB sub-block,
+whole-L2 base segment (1.5 MiB, the 32 x L1d cap), huge-page arenas. Natively Windows reports 8
+P-cores and 12 E-cores (32 KiB L1d, 4 MiB L2 per 4-core cluster): 20 threads > 8 cores with the
+largest L1d, so the HT halves apply although the part has no SMT: 24 KiB sub-block, base
+segment half the E-core share (512 KiB), and no huge pages on Windows. Reading, one cause per
+band, not yet separated by A/B:
+- 1e10-1e12: the sub-block. 48 KiB overflowed the E-cores (-18% by hand under WSL, see
+  [the hybrid sub-block](#sub-block-on-a-hybrid-the-smallest-l1d-with-one-thread-per-core-kept-2026-12-03)).
+- 1e13, full count and tail: the 512 KiB base segment. Our gain shrinks where WSL took the
+  whole-L2 base (> 40K base primes), and the ratio goes 0.94x -> 1.01x (count), 0.93x -> 1.04x
+  (tail). Next: `B='-s 31457280'` (1 MiB, the whole E-core share) at 1e12/1e13 on the 255HX.
+  The i5-11400F control (SMT, native) loses with it, as it should: +28% at 1e12, +58% at 1e13.
+- 1e17-1e18 tails: no huge pages (WSL had them). primesieve doesn't move there. Windows itself
+  is not the cost: the i5-11400F, which had no huge pages under WSL either, runs them faster natively.
+
+i5-11400F (6 cores with SMT, the same configuration on both), native round 1dac576 against the
+WSL table it replaced: tails 1e13-1e18 eratostenes +0.2 / -0.8 / -3.3 / -4.6 / -7.3 / -5.1%,
+primesieve -1.0 / -2.9 / -1.7 / -3.2 / -4.4 / -5.8%; counts 1e10-1e13 eratostenes -0.8 / +0.3 /
++4.4 / +5.1%, primesieve +3.5 / +0.3 / +1.8 / +1.7%. An earlier native tails round (2d1b47f, same
+sieve code) had eratostenes +8.5% at 1e13 and +2.0% at 1e18; it did not repeat, so it was the
+round, not Windows.
+
+i5-3470 (4 cores, no SMT) on Windows 7: 1dac576 built with MinGW-w64's msvcrt and
+`-march=ivybridge`, primesieve 13.0 with the same toolchain, means of 3, against the table it
+replaced (Ubuntu live USB, a93b55c, primesieve 12). Change, counts 1e10-1e13 then tails 1e13-1e18:
+eratostenes -27.2 / -21.3 / -21.1 / -16.3% and -15.6 / -13.5 / -13.0 / -18.5 / -9.9 / -5.6%,
+primesieve -19.5 / -11.6 / +2.1 / -3.1% and -7.2 / -10.4 / -12.0 / -17.0 / -14.6 / +3.9%. Build,
+primesieve version and system changed together, so nothing here is attributed: both programs
+got faster on most rows, and our extra lead in the dense counts fits the small-tier changes
+since October (aligned turns, per-call cut). Counts now 0.91 / 0.89 / 0.76 / 0.82x, tails
+0.72-0.84x. Spread of the 3 runs: ours 0.3% at 1e12 and 0.1% at 1e13, primesieve's 7.8% and 3.0%
+(69.6-75.0 s, 866.8-892.7 s).
+
 ## Threads, scheduling and whole-run profiles
 
 `run_parallel_chunks` (src/main.cpp) splits the range into threads x 150 chunks of at least
@@ -2061,6 +2106,37 @@ primes / 15 (N above ~4e12) one worker prints alone and carries its sieve over. 
 `primesieve -p > /dev/null` 6.0 s; last 1e10 below 1e18 (one worker) 8.2 s vs primesieve's
 10.9 s. On a disk the bytes decide: ext4 (WSL), `sync` included, `--print` to a file 33.3 s,
 the old parallel writer 29.8 s, the `.db` 0.86 s.
+
+### First AMD: Zen 4c, the lead is the SMT sibling's (measured, 2026-12-06)
+
+AMD EPYC 8024P (Zen 4c, 8 cores / 16 threads, 32 KiB L1d and 1 MiB L2 per core, L3 2 x 16 MiB, one
+per 4-core CCD), bare metal rented by the hour, Debian 13, GCC, primesieve 13.0 built the same way;
+1dac576, means of 3 interleaved pairs (`make test`: 105 OK). All 16 threads: counts 1e10-1e13
+0.89 / 0.88 / 0.91 / 0.91x, tails 1e13-1e18 0.95 / 0.96 / 0.97 / 0.97 / 0.99 / 1.01x (BENCHMARK.md).
+One thread per core and one thread:
+
+| | 1e10 | 1e11 | 1e12 | tail 1e13 | tail 1e15 | tail 1e17 | tail 1e18 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `-t 16` | 0.89x | 0.88x | 0.91x | 0.95x | 0.97x | 0.99x | 1.01x |
+| `-t 8` | 1.11x | 1.20x | 1.09x | 1.20x | 0.92x | 1.04x | 1.02x |
+| `-t 1` (tails: last 1e10) | 1.12x | 1.25x | | 1.13x | 1.10x | 1.04x | |
+
+(`-t 8` 1e15 is primesieve's own bump: 5.438 s there, 5.454 s at 1e16.) Per core primesieve is
+10-25% ahead, as on Intel with 13.0 (1.14-1.32x at 1e11 on one thread). The sibling thread is
+ours: from 8 to 16 threads the 1e13 tail goes 3.642 -> 2.847 s here (-22%), primesieve's 3.025 ->
+2.986 s (-1%). Our kernels wait on memory and the sibling fills the waits; primesieve's already keep
+the core busy. The lever left is per-core work in the dense tiers, on both vendors. Up top the
+Intel lead (tails 0.72-0.83x) is gone: the sparse tier ties here.
+
+AVX-512 (`benchmark_ab`, last 1e10, 5 pairs, cycles:u): the default `-march=native` build (234
+EVEX instructions, all compiler vectorization) against `-mno-avx512f`: without it +3.1 / +2.3 /
++1.4 / +1.0 / +0.4% instructions at 1e11 / 1e12 / 1e13 / 1e15 / 1e17, cycles -3.1% (5/5) / -0.1 /
++0.5 / +0.5 / +1.4%, wall 1-4% lower. Worth nothing here; Zen 4 runs it as two 256-bit halves.
+
+Windows below the 64-bit ceiling 2^64 - 2^36 - 1, 16 threads (mean of 2; 1e13 one pair): 1e9
+1.962 / 3.098 s 0.63x, 1e10 3.188 / 3.965 s 0.80x, 1e11 12.253 / 12.319 s 0.99x, 1e12 81.925 /
+79.121 s 1.04x, 1e13 757.303 / 741.903 s 1.02x (the i5-13500 in README.md: 0.86 / 0.73 / 0.78 /
+0.83 / 0.84x).
 
 ## Wheel and stepping tables
 
