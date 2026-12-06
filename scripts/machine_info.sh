@@ -15,7 +15,12 @@ tpc=$(lscpu 2>/dev/null | sed -nE 's/^Thread\(s\) per core: *//p')
 # last-level cache from /proc/cpuinfo, which MSYS2 emulates.
 if [ -z "$cpu" ] && [ -r /proc/cpuinfo ]; then
     cpu=$(sed -nE 's/^model name\s*: *//p' /proc/cpuinfo | head -1)
-    tpc=$(awk -F': *' '/^siblings/ && !s {s = $2} /^cpu cores/ && !c {c = $2} END {if (s && c) print s / c}' /proc/cpuinfo)
+    # Threads per core from Windows' own count of cores: MSYS2's "cpu cores"
+    # said 2 per core on the Core Ultra 7 255HX, which has no SMT. Rounded
+    # up, like lscpu's maximum on a hybrid with SMT on the P-cores only.
+    tpc=$(powershell.exe -NoProfile -Command '$p = Get-CimInstance Win32_Processor; [math]::Ceiling(($p | Measure-Object NumberOfLogicalProcessors -Sum).Sum / ($p | Measure-Object NumberOfCores -Sum).Sum)' 2>/dev/null | tr -d '\r')
+    [[ "$tpc" =~ ^[0-9]+$ ]] ||
+        tpc=$(awk -F': *' '/^siblings/ && !s {s = $2} /^cpu cores/ && !c {c = $2} END {if (s && c) print s / c}' /proc/cpuinfo)
     caches=$(awk -F': *' '/^cache size/ {split($2, a, " "); printf "last level %d MiB", a[1] / 1024; exit}' /proc/cpuinfo)
 fi
 ram=$(awk '/^MemTotal:/ {printf "%.1f GiB", $2 / 1048576}' /proc/meminfo 2>/dev/null)

@@ -39,12 +39,16 @@ case "$(cd "$DIR" && pwd -P)" in
 esac
 
 echo "Building eratostenes..." >&2
-make -s eratostenes >/dev/null 2>"$DIR/benchmark_print_build.log" || { cat "$DIR/benchmark_print_build.log" >&2; exit 1; }
+make -s >/dev/null 2>"$DIR/benchmark_print_build.log" || { cat "$DIR/benchmark_print_build.log" >&2; exit 1; }
 rm -f "$DIR/benchmark_print_build.log"
 WORK=$(mktemp -d "$DIR/eratostenes-print.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
-cp ./eratostenes "$WORK/eratostenes"
-BIN="$WORK/eratostenes"
+# Windows (MSYS2): the build is eratostenes.exe (a leftover Linux
+# `eratostenes` next to it can't run there).
+SRC_BIN=./eratostenes
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) SRC_BIN=./eratostenes.exe ;; esac
+cp "$SRC_BIN" "$WORK/"
+BIN="$WORK/${SRC_BIN#./}"
 OUT="$WORK/primes.txt"
 ERR="$WORK/stderr.txt"
 
@@ -71,6 +75,9 @@ if [ "$FS" = tmpfs ] && [[ " $TARGETS " == *" sync "* ]]; then
     TARGETS=$(echo " $TARGETS " | sed 's/ sync / /' | xargs)
 fi
 
+# bash's `time` writes the locale's decimal separator ("0,137" in German,
+# MSYS2 inherits Windows' language), which awk reads as 0.
+export LC_ALL=C
 TIMEFORMAT='%R %U %S'
 # run PROGRAM N TARGET -> sets wall, cpu
 run() {
@@ -107,11 +114,13 @@ for n in $NS; do
                 [ "$check" = 1 ] && mv "$OUT" "$OUT.$prog"
             done
             if [ "$check" = 1 ]; then
-                if ! cmp -s "$OUT.era" "$OUT.ps"; then
+                # On Windows primesieve ends its lines in "\r\n" and
+                # eratostenes in "\n", as on Linux: compared without the "\r".
+                if ! cmp -s <(tr -d '\r' < "$OUT.era") <(tr -d '\r' < "$OUT.ps"); then
                     echo "N=$n: eratostenes and primesieve printed different primes" >&2
                     exit 1
                 fi
-                SIZE[$n]=$(stat -c%s "$OUT.ps")
+                SIZE[$n]=$(stat -c%s "$OUT.era")
                 rm -f "$OUT.era" "$OUT.ps"
             fi
             echo "  N=$n $target rep=$r eratostenes=${we[-1]}s primesieve=${wp[-1]}s" >&2

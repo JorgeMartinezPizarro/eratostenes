@@ -29,6 +29,9 @@ set -u
 cd "$(dirname "$0")/.."
 
 BIN=./eratostenes
+# Windows (MSYS2): name the .exe, or a leftover Linux build called
+# `eratostenes` in the same folder would be taken (and can't run there).
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) BIN=./eratostenes.exe ;; esac
 PRIMECOUNT=${PRIMECOUNT:-primecount}
 THREADS=${THREADS:-$(nproc 2>/dev/null || echo 4)}
 
@@ -329,7 +332,10 @@ expect_log "small: the whole L1d, one per core" "^Starting.* 3474 small base pri
 # below the sparse regime when an octave of base primes lands in the sparse
 # tier. Needs the machine's own L3 (sysfs; on Windows, MSYS2's /proc/cpuinfo
 # "cache size", the last level), so only where it is >= 4 MiB: at -t 1 the
-# whole L3 is one thread's.
+# whole L3 is one thread's. L1 and L2 are forced, so the segment (256 KiB)
+# doesn't depend on the machine: with its own L2 the segment can be wide
+# enough (1 MiB on a 3 MiB-L2 Arrow Lake) that no octave reaches the
+# sparse tier at 1e13, and the gate rightly changes nothing.
 L3_KB=$(cat /sys/devices/system/cpu/cpu0/cache/index3/size 2>/dev/null | tr -d 'K')
 L3_LEVEL=$(cat /sys/devices/system/cpu/cpu0/cache/index3/level 2>/dev/null)
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)
@@ -337,7 +343,7 @@ case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)
     L3_LEVEL=3 ;;
 esac
 if [ -n "$L3_KB" ] && [ "$L3_LEVEL" = "3" ] && [ "$L3_KB" -ge 4096 ]; then
-    expect_log "1/4 cutoff by L3 per active thread (-t 1)" "sparse cutoff: 1/4 of the segment \(L3 per active thread >= 4 MiB\)" 10000000000000 --start 9999999000000 -t 1
+    expect_log "1/4 cutoff by L3 per active thread (-t 1)" "sparse cutoff: 1/4 of the segment \(L3 per active thread >= 4 MiB\)" 10000000000000 --start 9999999000000 -t 1 --l1-bytes 32768 --l2-bytes 262144
     # A 384 KiB segment (3.1M wheel indices, the whole forced L2 with one thread per core):
     # 1/4 of it is below sqrt(1e12) = 1e6 but less than an octave below, so the margin keeps
     # the sparse tier away (--tune sparse=1/4 would put 35,108 primes in it). Fixed sizes: a

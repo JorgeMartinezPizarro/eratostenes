@@ -23,6 +23,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 BIN=./eratostenes
+# Windows (MSYS2): name the .exe, or a leftover Linux build called
+# `eratostenes` in the same folder would be taken (and can't run there).
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) BIN=./eratostenes.exe ;; esac
 THREADS="${THREADS:-$(nproc)}"
 N_IN="${N:-1e13}"
 WIDTH_IN="${WIDTH:-1e10}"

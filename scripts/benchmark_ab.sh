@@ -29,8 +29,12 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-BIN_A="${BIN_A:-./eratostenes}"
-BIN_B="${BIN_B:-./eratostenes}"
+BIN=./eratostenes
+# Windows (MSYS2): name the .exe, or a leftover Linux build called
+# `eratostenes` in the same folder would be taken (and can't run there).
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) BIN=./eratostenes.exe ;; esac
+BIN_A="${BIN_A:-$BIN}"
+BIN_B="${BIN_B:-$BIN}"
 A_CFG="${A:-}"
 B_CFG="${B:-}"
 NS="${NS:-${N:-1e13}}"
