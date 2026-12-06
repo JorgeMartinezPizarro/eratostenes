@@ -10,8 +10,6 @@ services:
       dockerfile: docker/Dockerfile
       target: eratostenes
     image: eratostenes:latest
-    volumes:
-      - ../output:/output
 
   # Full toolchain (gcc + primesieve): runs `make test`/`benchmark` inside
   # the container, see Makefile's docker-* targets below.

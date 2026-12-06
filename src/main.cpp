@@ -9,20 +9,16 @@
 //      of them, carrying its sieve from chunk to chunk, and steals the back
 //      of another run when its own is done (run_parallel_chunks: work isn't
 //      uniform across chunks, nor across cores).
-//   3. No -o or --print (the default): one pass that only counts.
+//   3. No --print (the default): one pass that only counts.
 //   4. --print: the primes on stdout, in order. The chunks go out in order
 //      instead of as contiguous runs: workers sieve them into text buffers
 //      that the main thread writes in chunk order, a few in flight
 //      (run_print).
-//   5. -o PATH.db: one pass. Each thread appends its
-//      compressed blocks to the .blk sidecar at offsets handed out by an
-//      atomic counter (block_file.hpp), and only the small index rows go
-//      through a queue to SQLite's single writer. Each block's position is
-//      chunk-relative at first; SqlitePrimeStore::finish corrects it once
-//      every chunk's prime count is known.
+// Every pass hands each chunk's primes to a sink one segment at a time
+// (sinks.hpp), so another output can plug in there.
 //
 // The wheel's own primes (WHEEL_PRIMES) don't take part in the wheel
-// numbering: chunk 0's writer emits them directly (wheel_primes_from).
+// numbering: they are counted or printed directly (wheel_primes_from).
 
 #include <algorithm>
 #include <cstdio>
@@ -37,44 +33,24 @@
 #include <mutex>
 #include <chrono>
 #include <cmath>
-#include <filesystem>
 #include <memory>
 #include <optional>
 #include <stdexcept>
-#include <unistd.h>
 
 #include "arg_parser.hpp"
 #include "base_sieve.hpp"
 #include "colors.hpp"
-#include "gap_block_sink.hpp"
+#include "platform.hpp"
 #include "presieve.hpp"
 #include "segment_sieve.hpp"
 #include "sinks.hpp"
-#include "sqlite_prime_store.hpp"
 #include "tuning.hpp"
 #include "wheel.hpp"
 
-namespace fs = std::filesystem;
-
-// Writes a (small, already-known) list of primes straight into a .db store,
-// with no threading -- used by the tiny-N early-return paths below, where
-// N is too small for the parallel wheel machinery to apply at all.
-static void write_tiny_db(const std::string& path, const std::vector<uint64_t>& primes,
-                           uint64_t range_start, uint64_t limit, uint64_t block_size, int zstd_level) {
-    SqlitePrimeStore store(path);
-    {
-        GapBlockSink sink(0, block_size, zstd_level, store.block_file(),
-                           [&store](PendingBlock b) { store.push(std::move(b)); });
-        for (uint64_t p : primes) sink.write_uint64(p);
-        sink.flush();
-    }
-    store.finish(primes.size(), range_start, limit, WHEEL_MOD, block_size, zstd_level, {});
-}
-
 // The wheel's own primes (WHEEL_PRIMES, e.g. 2, 3, 5) at or above `start`:
-// they don't take part in the wheel numbering, so the first chunk's writer
-// emits them directly. All of them without --start, none for any --start
-// past the wheel's last prime.
+// they don't take part in the wheel numbering, so the passes count or print
+// them directly. All of them without --start, none for any --start past the
+// wheel's last prime.
 static std::vector<uint64_t> wheel_primes_from(uint64_t start) {
     std::vector<uint64_t> v;
     for (uint64_t p : WHEEL_PRIMES) if (p >= start) v.push_back(p);
@@ -171,8 +147,8 @@ static SieveSlot& sieve_slot(const TierSet& t, uint64_t base_prime_max, const Pr
 }
 
 // Runs a chunk through SegmentSieve, segment by segment, feeding every
-// found prime to 'out'. Shared by every pass (count-only, byte-counting,
-// writing) -- they only differ in which Writer they pass in.
+// found prime to 'out'. Shared by both passes (counting, printing) -- they
+// only differ in which Writer they pass in.
 //
 // A chunk that starts where the thread's previous one on the same tiers
 // ended (run_parallel_chunks hands out contiguous runs) carries on from that
@@ -379,7 +355,7 @@ static void run_parallel_chunks(unsigned workers, const std::vector<ChunkRange>&
     }
 }
 
-// Everything main() has decided by the time the sieve starts, for the three
+// Everything main() has decided by the time the sieve starts, for the two
 // modes below.
 struct RunPlan {
     const Options& opt;
@@ -411,7 +387,7 @@ struct RunPlan {
     }
 };
 
-// Count-only (no -o, no --print): a single pass, no I/O of any kind.
+// Count-only (no --print): a single pass, no I/O of any kind.
 static int run_count(const RunPlan& plan) {
     const Colors& C = plan.C;
     std::vector<uint64_t> prime_counts(plan.ranges.size(), 0);
@@ -436,52 +412,6 @@ static int run_count(const RunPlan& plan) {
         C.headline, C.reset,
         C.bold, format_thousands(total_primes).c_str(), C.reset,
         range_desc(plan.range_start, plan.opt.limit).c_str(),
-        C.headline, C.reset, C.time, total_s, C.reset, C.headline, total_mprimes, C.reset);
-
-    return 0;
-}
-
-// -o *.db: a single pass. Each chunk's GapBlockSink gap-encodes and
-// compresses blocks of db_block_size primes, writes them to the .blk and
-// pushes their index rows to the store, with chunk-relative positions that
-// finish() corrects from every chunk's prime count.
-static int run_db(const RunPlan& plan) {
-    const Options& opt = plan.opt;
-    const Colors& C = plan.C;
-    const unsigned num_chunks = static_cast<unsigned>(plan.ranges.size());
-    std::vector<uint64_t> prime_counts(num_chunks, 0);
-    SqlitePrimeStore store(opt.output);
-    plan.pass("writing", [&](unsigned i, auto sieve) {
-        GapBlockSink sink(i, opt.db_block_size, opt.zstd_level, store.block_file(),
-                          [&store](PendingBlock b) { store.push(std::move(b)); });
-        if (i == 0)
-            for (uint64_t p : wheel_primes_from(plan.range_start)) sink.write_uint64(p);
-        prime_counts[i] = sieve(sink);
-        sink.flush();
-    });
-
-    prime_counts[0] += wheel_primes_from(plan.range_start).size();
-
-    std::vector<uint64_t> chunk_offset(num_chunks, 0);
-    for (unsigned i = 1; i < num_chunks; ++i) chunk_offset[i] = chunk_offset[i - 1] + prime_counts[i - 1];
-    uint64_t total_primes = num_chunks ? chunk_offset.back() + prime_counts.back() : 0;
-
-    store.finish(total_primes, plan.range_start, opt.limit, WHEEL_MOD, opt.db_block_size, opt.zstd_level, chunk_offset);
-
-    auto t_end = std::chrono::steady_clock::now();
-    double total_s = std::chrono::duration<double>(t_end - plan.t_start).count();
-    double total_mprimes = total_s > 0 ? (total_primes / 1e6 / total_s) : 0.0;
-    // The index (.db) plus the blocks (.blk): what the output takes on disk.
-    uint64_t db_bytes = fs::file_size(opt.output) + fs::file_size(blk_path_for(opt.output));
-    double bytes_per_prime = total_primes ? static_cast<double>(db_bytes) / total_primes : 0.0;
-
-    std::fprintf(stderr,
-        "%sDone.%s %s%s%s primes found %s %s(%.2f GB, %.3f B/prime)%s.\n"
-        "  %stotal:%s      %s%7.3fs%s  (%s%.1f M primes/s%s)\n",
-        C.headline, C.reset,
-        C.bold, format_thousands(total_primes).c_str(), C.reset,
-        range_desc(plan.range_start, opt.limit).c_str(),
-        C.dim, db_bytes / 1e9, bytes_per_prime, C.reset,
         C.headline, C.reset, C.time, total_s, C.reset, C.headline, total_mprimes, C.reset);
 
     return 0;
@@ -516,7 +446,7 @@ static int run_print(const RunPlan& plan) {
     // No progress line when stdout is the terminal too: it would land among the primes.
     std::atomic<uint64_t> no_progress{0};
     std::optional<Progress> progress;
-    if (!isatty(STDOUT_FILENO)) progress.emplace(C, "printing", plan.total_span);
+    if (!platform::is_terminal(stdout)) progress.emplace(C, "printing", plan.total_span);
     std::atomic<uint64_t>& done_k = progress ? progress->k : no_progress;
 
     const auto worker = [&] {
@@ -626,6 +556,7 @@ int main(int argc, char** argv) {
     }
 
     const Colors C(stderr_supports_color());
+    platform::binary_stdout();
 
     auto t_start = std::chrono::steady_clock::now();
 
@@ -638,9 +569,6 @@ int main(int argc, char** argv) {
         if (opt.print) {
             for (uint64_t p : small) std::printf("%llu\n", static_cast<unsigned long long>(p));
             std::fprintf(stderr, "Done. %zu prime(s) printed %s.\n", small.size(), range_desc(opt.start, opt.limit).c_str());
-        } else if (!opt.output.empty()) {
-            write_tiny_db(opt.output, small, opt.start, opt.limit, opt.db_block_size, opt.zstd_level);
-            std::fprintf(stderr, "Done. %zu prime(s) written to %s\n", small.size(), opt.output.c_str());
         } else {
             std::fprintf(stderr, "Done. %zu prime(s) found %s.\n", small.size(), range_desc(opt.start, opt.limit).c_str());
         }
@@ -687,8 +615,7 @@ int main(int argc, char** argv) {
     // --start N0: sieve just [N0, N] instead of [0, N]. Every base prime is
     // still activated for that range, so a tail of a large N costs what the
     // same segments cost in a full run. The count is the tail's, not pi(N);
-    // with -o or --print only the tail is written (a .db's positions start
-    // at its first prime, meta.range_start = N0).
+    // --print writes only the tail.
     uint64_t range_start = opt.start; // below N, parse_args
     if (range_start) {
         std::fprintf(stderr, "WARNING: --start %llu -- only [%llu, %llu] is sieved; the count is NOT pi(N).\n",
@@ -755,13 +682,12 @@ int main(int argc, char** argv) {
                          gib(mem.shared + mem.per_thread * mem.threads), mem.threads, gib(mem.budget), why);
     }
 
-    // Worker exceptions (pwrite() on a full disk, the bucket ring's sizing
+    // Worker exceptions (a failed write to stdout, the bucket ring's sizing
     // check) are rethrown by the run_* functions and end here.
     const RunPlan plan{opt, C, P, std::move(ranges), actual_threads, base_limit, presieve,
                        std::move(fresh_primes), total_span, range_start, t_start};
     try {
         if (opt.print) return run_print(plan);
-        if (!opt.output.empty()) return run_db(plan);
         return run_count(plan);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "\nError: %s\n", e.what());

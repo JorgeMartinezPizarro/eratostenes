@@ -12,18 +12,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <vector>
 
-// madvise(MADV_HUGEPAGE) for the ring's arenas (huge_arenas, decided in
-// tuning.hpp). Best effort: THP in "madvise" or "always" mode.
-#include <sys/mman.h>
 #ifdef __BMI2__
 #include <immintrin.h>
 #endif
 
 #include "base_sieve.hpp"
 #include "erat_small.hpp"
+#include "platform.hpp"
 #include "wheel.hpp"
 #include "wheel210_big.hpp"
 
@@ -386,11 +385,12 @@ private:
         erat::DenseState* entries() { return reinterpret_cast<erat::DenseState*>(this + 1); }
         erat::DenseState* block_end() { return reinterpret_cast<erat::DenseState*>(reinterpret_cast<char*>(this) + BLK_BYTES); }
     };
-    struct AlignedFree { void operator()(char* p) const { std::free(p); } };
+    struct AlignedFree { void operator()(char* p) const { platform::aligned_free(p); } };
     Blk* alloc_blk() {
         if (free_.empty()) {
-            char* c = static_cast<char*>(std::aligned_alloc(huge_arenas_ ? arena_bytes_ : BLK_BYTES, arena_bytes_));
-            if (c && huge_arenas_) madvise(c, arena_bytes_, MADV_HUGEPAGE); // best effort
+            char* c = static_cast<char*>(platform::aligned_alloc_bytes(huge_arenas_ ? arena_bytes_ : BLK_BYTES, arena_bytes_));
+            if (!c) throw std::bad_alloc();
+            if (huge_arenas_) platform::advise_huge_pages(c, arena_bytes_);
             chunks_.emplace_back(c);
             for (size_t i = 0; i < arena_bytes_ / BLK_BYTES; ++i) free_.push_back(reinterpret_cast<Blk*>(c + i * BLK_BYTES));
         }

@@ -11,6 +11,13 @@ cd "$(dirname "$0")/.."
 cpu=$(lscpu 2>/dev/null | sed -nE 's/^Model name: *//p' | head -1)
 caches=$(lscpu 2>/dev/null | sed -nE 's/^(L1d|L2|L3)( cache)?: *(.*)$/\1 \3/p' | paste -sd ';' - | sed 's/;/; /g')
 tpc=$(lscpu 2>/dev/null | sed -nE 's/^Thread\(s\) per core: *//p')
+# No lscpu (MSYS2 on Windows): the model, threads per core and the
+# last-level cache from /proc/cpuinfo, which MSYS2 emulates.
+if [ -z "$cpu" ] && [ -r /proc/cpuinfo ]; then
+    cpu=$(sed -nE 's/^model name\s*: *//p' /proc/cpuinfo | head -1)
+    tpc=$(awk -F': *' '/^siblings/ && !s {s = $2} /^cpu cores/ && !c {c = $2} END {if (s && c) print s / c}' /proc/cpuinfo)
+    caches=$(awk -F': *' '/^cache size/ {split($2, a, " "); printf "last level %d MiB", a[1] / 1024; exit}' /proc/cpuinfo)
+fi
 ram=$(awk '/^MemTotal:/ {printf "%.1f GiB", $2 / 1048576}' /proc/meminfo 2>/dev/null)
 ps_ver=$(primesieve --version 2>/dev/null | head -1 | sed 's/,.*//')
 # Inside the dev container there is no .git: the Makefile's docker-* targets

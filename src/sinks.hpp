@@ -1,13 +1,13 @@
 #pragma once
 // "Sinks" for SegmentSieve: what is done with the primes of each segment.
 //
-//  - NullSink: count mode (no -o, no --print); sieve_and_emit only counts.
+//  - NullSink: count mode (no --print); sieve_and_emit only counts.
 //  - TextSink: --print, the primes as text into a buffer that main.cpp's
 //    run_print writes to stdout in order.
-//  - GapBlockSink (gap_block_sink.hpp): -o, the .db's compressed blocks.
 //
 // A sink with write_segment(words, k_low, count) gets every segment whole;
-// one without it gets a count only.
+// one without it gets a count only. Another output (a file, an index) plugs
+// in here: one sink per chunk, called from the thread sieving it.
 
 #include <algorithm>
 #include <charconv>
@@ -45,8 +45,9 @@ struct TextSink {
     // Every prime of a sieved segment, one per line: wheel index k_low + i is
     // prime when bit i of `words` is clear, for i < count. Returns how many.
     // The primes are counted first so that room for all of them is made
-    // once and the lines go out through a local pointer (see
-    // GapBlockSink::write_segment on why locals).
+    // once and the lines go out through a local pointer: written through a
+    // char pointer, the text could alias any member, so a member cursor
+    // would be reloaded and stored on every prime.
     uint64_t write_segment(const uint64_t* words, uint64_t k_low, uint64_t count) {
         constexpr size_t MAX_LINE = 21; // 20 digits and '\n'
         const uint64_t words_needed = (count + 63) / 64;

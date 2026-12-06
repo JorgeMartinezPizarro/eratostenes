@@ -1,16 +1,21 @@
 #pragma once
-// CPU cache detection from Linux sysfs (/sys/devices/system/cpu/cpu*/cache),
-// and the two sizes the sieve derives from it: the segment width (from the
-// L2 share per thread) and the small tier's sub-block (from the L1d). Every
-// function returns 0 / empty on failure (non-Linux, no sysfs, odd format);
-// callers fall back to conservative defaults, and --l1-bytes/--l2-bytes
-// (arg_parser.hpp) override detection by hand.
+// CPU cache detection, from Linux sysfs (/sys/devices/system/cpu/cpu*/cache)
+// or on Windows from GetLogicalProcessorInformationEx, and the two sizes the
+// sieve derives from it: the segment width (from the L2 share per thread)
+// and the small tier's sub-block (from the L1d). Both backends give the same
+// thing, each logical CPU's caches and how many logical CPUs share each one,
+// so a hybrid's P-cores and E-cores tell apart on both. Every function
+// returns 0 / empty on failure (no sysfs, odd format); callers fall back to
+// conservative defaults, and --l1-bytes/--l2-bytes (arg_parser.hpp) override
+// detection by hand.
 
 #include <algorithm>
 #include <cstdint>
 #include <fstream>
 #include <string>
 #include <vector>
+
+#include "platform.hpp"
 
 // How many logical CPUs are named in a Linux sysfs "list" string, e.g.
 // "0-1" (2), "12-15,20-23" (8), "5" (1). Used to turn a shared cache's
@@ -43,17 +48,64 @@ inline int count_cpu_list(const std::string& s) {
     return count;
 }
 
-// A logical CPU's cache at a given level (1 = L1 data, 2 = L2, 3 = L3), from
+// A logical CPU's cache at a given level (1 = L1 data, 2 = L2, 3 = L3): its
+// total size in bytes and how many logical CPUs share that instance. From
 // Linux sysfs (also inside a Docker container on the host kernel; Docker
-// Desktop's VM reports a made-up topology): its total size in bytes and how
-// many logical CPUs share that instance (its "shared_cpu_list" cardinality).
-// {0, 0} when the level isn't there or sysfs can't be read; sharers alone
-// is 0 when the size was read but the sharing list wasn't.
+// Desktop's VM reports a made-up topology, and so does WSL2), where sharers
+// is the "shared_cpu_list" cardinality; or from Windows' cache records.
+// {0, 0} when the level isn't there or can't be read; sharers alone is 0
+// when the size was read but the sharing list wasn't.
 struct CpuCacheInfo {
     uint64_t total_bytes = 0;
     int sharers = 0;
 };
+
+#ifdef _WIN32
+// Every data or unified cache instance Windows reports
+// (GetLogicalProcessorInformationEx, RelationCache), read once: its level,
+// its size and the logical CPUs that share it (group * 64 + the bit in its
+// affinity mask).
+struct WinCacheInstance {
+    int level;
+    uint64_t bytes;
+    std::vector<int> cpus;
+};
+inline const std::vector<WinCacheInstance>& windows_cache_instances() {
+    static const std::vector<WinCacheInstance> instances = [] {
+        std::vector<WinCacheInstance> v;
+        DWORD len = 0;
+        if (GetLogicalProcessorInformationEx(RelationCache, nullptr, &len) ||
+            GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+            return v;
+        std::vector<unsigned char> buf(len);
+        if (!GetLogicalProcessorInformationEx(
+                RelationCache, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len))
+            return v;
+        for (DWORD off = 0; off < len;) {
+            const auto* r = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+            if (r->Size == 0) break;
+            off += r->Size;
+            if (r->Relationship != RelationCache) continue;
+            const CACHE_RELATIONSHIP& c = r->Cache;
+            if (c.Type != CacheData && c.Type != CacheUnified) continue;
+            WinCacheInstance w{c.Level, c.CacheSize, {}};
+            for (int b = 0; b < 64; ++b)
+                if ((c.GroupMask.Mask >> b) & 1) w.cpus.push_back(c.GroupMask.Group * 64 + b);
+            v.push_back(std::move(w));
+        }
+        return v;
+    }();
+    return instances;
+}
+#endif
+
 inline CpuCacheInfo detect_cpu_cache_info(int cpu_id, int target_level) {
+#ifdef _WIN32
+    for (const WinCacheInstance& w : windows_cache_instances())
+        if (w.level == target_level && std::find(w.cpus.begin(), w.cpus.end(), cpu_id) != w.cpus.end())
+            return {w.bytes, static_cast<int>(w.cpus.size())};
+    return {};
+#else
     std::string cpu_dir = "/sys/devices/system/cpu/cpu" + std::to_string(cpu_id);
     for (int idx = 0; idx < 8; ++idx) {
         std::string base = cpu_dir + "/cache/index" + std::to_string(idx);
@@ -91,6 +143,7 @@ inline CpuCacheInfo detect_cpu_cache_info(int cpu_id, int target_level) {
         return {total_bytes, sharers};
     }
     return {};
+#endif
 }
 
 // A logical CPU's share (bytes) of a given cache level: that cache
@@ -104,8 +157,9 @@ inline uint64_t detect_cpu_cache_share(int cpu_id, int target_level) {
 }
 
 // Per-logical-CPU cache sizing, indexed by CPU id, for every online CPU
-// sysfs lists. Empty if CPU 0 alone can't be read, so callers can tell
-// "no topology here" from "one CPU".
+// sysfs lists (on Windows, every active logical processor). Empty if CPU 0
+// alone can't be read, so callers can tell "no topology here" from "one
+// CPU".
 //
 // l2_share is the L2 divided by the CPUs that share it (an i5-13500 P-core:
 // 1280K / 2 = 640K; an E-core cluster: 2048K / 4 = 512K). l1_raw is the
@@ -120,9 +174,16 @@ struct CpuCacheTopology {
 };
 inline CpuCacheTopology detect_cpu_cache_topology() {
     CpuCacheTopology topo;
+#ifdef _WIN32
+    const int cpus = static_cast<int>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+#endif
     for (int cpu = 0; ; ++cpu) {
+#ifdef _WIN32
+        if (cpu >= cpus) break;
+#else
         std::ifstream probe("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cache/index0/level");
         if (!probe) break;
+#endif
         CpuCacheInfo l1 = detect_cpu_cache_info(cpu, 1);
         topo.l1_raw.push_back(l1.total_bytes);
         topo.l1_sharers.push_back(l1.sharers);

@@ -130,10 +130,8 @@ instead of as contiguous runs: each worker sieves the next chunk (~1-2M primes) 
 a text buffer, and the main thread writes the buffers in chunk order with a few in
 flight. A worker's chunks don't follow each other, so each activates the base primes
 afresh; once that would cost more than ~10% of a chunk (N above ~4e12) one worker
-prints alone, its chunks contiguous. `.db` output needs one pass, since each block
-goes to the next free offset of the `.blk` and its position is corrected afterwards
-(see §8). Count-only runs (no `-o`, no `--print`) are one pass and just `popcount`
-each finished word.
+prints alone, its chunks contiguous. Count-only runs (no `--print`) are one pass
+and just `popcount` each finished word.
 
 ## 5. Base prime activation
 
@@ -247,9 +245,8 @@ sparse, then extraction.
   iteration. [RESEARCH.md](RESEARCH.md#sparse-tier) has the measurements.
 
 Finally, **extraction**: invert each word (bit = 0 means prime) and either
-`popcount` it (count-only), hand the whole segment to the `.db` encoder (which walks
-its set bits with `ctz` and turns each into a wheel-index gap), or to the text sink
-of `--print` (which turns each into a decimal line).
+`popcount` it (count-only) or hand the whole segment to the text sink of `--print`
+(which walks its set bits with `ctz` and turns each into a decimal line).
 
 `small_limit` is the whole sub-block (half the L1d, all of it with one thread
 per core; at most the segment): with no per-prime entry or exit, a prime costs the
@@ -293,9 +290,11 @@ rest of the base primes go sparse.
 
 ## 7. Cache auto-tuning (`cpu_cache.hpp`, `tuning.hpp`)
 
-Two sizes are auto-tuned from the machine's real, detected cache sizes (read from
-`/sys/devices/system/cpu/...` on Linux by `cpu_cache.hpp`, with `--l1-bytes`/`--l2-bytes`
-overrides for when detection can't be trusted) rather than a fixed guess:
+Two sizes are auto-tuned from the machine's real, detected cache sizes (read by
+`cpu_cache.hpp` from `/sys/devices/system/cpu/...` on Linux, or from
+`GetLogicalProcessorInformationEx` on Windows: per logical CPU, each cache's size and
+how many CPUs share it, on both; with `--l1-bytes`/`--l2-bytes` overrides for when
+detection can't be trusted) rather than a fixed guess:
 
 - **Segment width**: half the detected L2, so the segment's own bit array stays
   cache-resident alongside a hyperthread sibling and the tiers' state. Past that
@@ -344,51 +343,25 @@ were measured on the i5-13500 (the P-core L1d wins by 2%, the P-core L2 loses by
 [RESEARCH.md](RESEARCH.md#cache-topology-sizing-per-cpu-minimum-step-kept) and the
 entries on each half-size margin.
 
-## 8. Output: text vs `.db`
+## 8. Output (`sinks.hpp`)
 
-`--print` writes one prime per line on stdout (§4). `-o` writes a `.db`, two files:
-`out.blk`, the primes grouped into fixed-size blocks, each block **delta-encoded**
-(storing gaps between consecutive primes instead of the primes themselves) and then
-zstd-compressed, one block after another; and `out.db`, a SQLite index with one
-small row per block (its starting position and prime count, its first prime, and
-its offset and length in the `.blk`). The gap is counted in **wheel indices** (§2),
-not integers: one byte = how many mod-30 candidates the next prime is ahead, with a
-rare 5-byte escape for the primes off the wheel (2, 3, 5) and gaps over 255
-candidates. Counted that way the gaps are close to independent and geometric, which
-zstd's Huffman stage codes within ~1% of their entropy; counted in integers (format
-1) they carry the residue-class structure zstd can't see, ~16-18% more bits per
-prime (see `gap_encoding.hpp`). The index is keyed by position
-(`idx_blocks_start`), so `nth_prime` finds the one block a query needs, `pread`s
-just its bytes from the `.blk` and decompresses that block -- a few index pages,
-one contiguous read, one zstd frame, whatever the file's size.
-
-The blocks never pass through SQLite: each sieve thread writes its finished block
-into the `.blk` itself, at an offset handed out by one atomic counter
-(`block_file.hpp`) -- any number of threads append at once, no lock, no gaps, no
-merge step; blocks land in completion order and the index says where each one is.
-Only the ~40-byte index rows go through a queue to a single writer thread, since
-SQLite allows one writer at a time; with the blocks themselves going through it,
-that writer was the bottleneck (see RESEARCH.md). The writer inserts each row with a position that's
-initially only correct *relative to its own chunk* (chunks finish out of order:
-every thread works on its own run of them at once, §4) -- once every chunk's real
-prime count is known (a free byproduct of the same sieve pass), a handful of cheap
-`UPDATE`s correct every block's position to its true, file-wide value. The `.db`
-records the `.blk`'s name and size, which `nth_prime` checks before reading.
-
-With `--start S` only the primes of `[S, N]` are written: in a `.db` their
-positions count from the first prime >= S (`pi(S - 1)` is unknown without sieving
-`[0, S)`), and `meta.range_start` records S. `nth_prime` answers by position (the
-N-th stored prime, `--slice`) and by value (`--next`, `--count X Y`, `--range`),
-the latter with a binary search over the blocks' first primes.
+Each chunk's worker hands its primes to a **sink** one segment at a time, from the
+thread that sieved it: `write_segment(words, k_low, count)` gets the segment's
+words, where bit i clear means wheel index `k_low + i` is prime. Count mode's sink
+has no `write_segment` and only counts; `--print`'s turns the segment into decimal
+lines in the chunk's buffer (§4). Any other output (a file format, an iterator for
+a library) would be one more sink. An indexed, compressed `.db` output lived here
+until 2026-12-06 and was removed to keep the project to sieving
+([RESEARCH.md](RESEARCH.md) keeps its measurements).
 
 ## 9. Verification
 
 `make test` (`scripts/test.sh`) checks pi(N) and primes by position against
 [primecount](https://github.com/kimwalisch/primecount), an independent reference
 implementation -- not hardcoded constants -- across several N and several
-parameter combinations (threads, segment width, cache-size overrides, `.db` block
-size, zstd level), plus checks `.db` output against `--print` position by
-position. Raw sieve performance is checked separately against
+parameter combinations (threads, segment width, cache-size overrides, tier
+cutoffs); every printed prime up to 2e6 against a plain sieve in awk; and that no
+combination changes a byte of `--print`. Raw sieve performance is checked separately against
 [primesieve](https://github.com/kimwalisch/primesieve) (see
 [BENCHMARK.md](BENCHMARK.md)).
 
@@ -432,4 +405,4 @@ This project's own, each measured against primesieve:
   main sieve's own kernels (§1).
 - Contiguous runs of chunks that carry the sieve across, steals priced with the run's
   measured rates, and a thread cap by memory (§4).
-- The output: the `.db` format and the ordered parallel `--print` (§4, §8).
+- The ordered parallel `--print` (§4).

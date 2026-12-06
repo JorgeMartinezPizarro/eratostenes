@@ -84,7 +84,10 @@ for n in $NS; do
     # (or the OOM killer). eratostenes would run on fewer threads by itself
     # (--max-mem), primesieve wouldn't.
     need_kb=$(awk -v n="$stop" -v t="$THREADS" 'BEGIN{r = sqrt(n); printf "%d", (t + 1) * 8 * 1.15 * r / log(r) / 1024}')
+    # MSYS2's /proc/meminfo has no MemAvailable: its MemFree is Windows'
+    # available physical memory.
     avail_kb=$(sed -nE 's/^MemAvailable: *([0-9]+) kB$/\1/p' /proc/meminfo 2>/dev/null || true)
+    [ -n "$avail_kb" ] || avail_kb=$(sed -nE 's/^MemFree: *([0-9]+) kB$/\1/p' /proc/meminfo 2>/dev/null || true)
     if [ -n "$avail_kb" ] && [ "$need_kb" -gt "$avail_kb" ]; then
         echo "  N=$n: skipped, needs ~$(awk -v k="$need_kb" 'BEGIN{printf "%.1f", k / 1048576}') GiB with $THREADS threads and MemAvailable is $(awk -v k="$avail_kb" 'BEGIN{printf "%.1f", k / 1048576}') GiB (try fewer THREADS)" >&2
         continue

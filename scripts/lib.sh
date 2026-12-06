@@ -74,6 +74,9 @@ warm_up() {
 # makes it the P-cores' clock.
 clock_start() {
     CLOCK_FILE=$(mktemp)
+    # On Windows (MSYS2) /proc/cpuinfo's MHz is the nominal clock, a fixed
+    # number: nothing to sample.
+    case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) CLOCK_PID=; return 0 ;; esac
     (
         while sleep 5 && kill -0 $$ 2>/dev/null; do
             awk '/^cpu MHz/ && $4 > m {m = $4} END {if (m) print m}' /proc/cpuinfo >>"$CLOCK_FILE" || true
@@ -89,6 +92,7 @@ clock_start() {
 # value in /proc/cpuinfo, "clock ? (VM)" in a VM, where that value is a fixed
 # number and not the clock (WSL2 shows the CPU's nominal one).
 clock_stop() {
+    if [ -z "$CLOCK_PID" ]; then CLOCK="clock ? (Windows)"; rm -f "$CLOCK_FILE"; return 0; fi
     kill "$CLOCK_PID" 2>/dev/null || true
     wait "$CLOCK_PID" 2>/dev/null || true
     CLOCK=$(awk '{s += $1; if (NR == 1 || $1 < m) m = $1}

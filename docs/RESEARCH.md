@@ -129,6 +129,9 @@ What is in the code today, by the day it went in:
 - **2026-12-03**: on a hybrid the one-thread-per-core sub-block is [the smallest L1d](#sub-block-on-a-hybrid-the-smallest-l1d-with-one-thread-per-core-kept-2026-12-03):
   a 48 KiB sub-block on a 32 KiB E-core ran 1.75x primesieve; i5-1235U `-t 1`/`-t 2` -2..-6% at
   1e10-1e11, -43% pinned to an E-core; i5-13500 `-t 6` -3..-5% (mean); every all-thread run unchanged.
+
+- **2026-12-06**: the `.db` output, `nth_prime`, SQLite and zstd [removed](#output-gap-encoding-and-the-db-format):
+  the project is the sieve alone (count and `--print`), with no dependency beyond a C++20 compiler.
 ## Contents
 
 - [Small and med64 tiers](#small-and-med64-tiers)
@@ -1715,7 +1718,14 @@ interleaved pairs, wall: P-core `-t 1` 1e10 -5.9% (6/6), E-core -43.4% (6/6), un
 runs with more threads than P-cores keep their configuration (startup logs identical on both
 Macs at `-t 1/2/4` and on the 1235U at `-t 4`), so no BENCHMARK.md table changes. Under WSL the
 255HX reports 48 KiB on all 20 cores, so the rule can't see its E-cores; `--tune subblock=2/3`
-does it by hand there. i5-13500 at `-t 6` (one thread per P-core; `benchmark-ab`, old build vs
+does it by hand there: 1e11 at 20 threads 687.9 -> 563.4 ms (-18.1%, hyperfine 10 runs; user
+time -17.8%), 0.91x -> 0.75x against primesieve 13.0 (755.7 ms); `--tune subblock=1/2` (24 KiB,
+what the native auto picks at 20 threads) 548.8 ms, 7.7% less CPU time than 32 KiB. Natively
+CPUID tells a hybrid part apart (leaf 7 EDX bit 15 = 1 on the 1235U; leaf 0x1A core type 0x40
+on cpu0, 0x20 on its E-cores), but WSL2 hides that too: bit 15 = 0, leaf 0x1A = 0, leaf 4 the
+P-core's caches. No flag left to key on, and gating the doubling on a hypervisor would undo it
+where it was measured (the dev PC under WSL, the Emerald Rapids VM), so under WSL on a hybrid
+the sub-block is `--tune subblock=1/2` by hand. i5-13500 at `-t 6` (one thread per P-core; `benchmark-ab`, old build vs
 `--tune subblock=2/3`, last 1e10 below N, 5 pairs, wall): 1e11 / 1e12 / 1e13 / 1e15 means -3.1 /
 -5.3 / -2.8 / -3.7%, medians -4.8 / +2.2 / -5.8 / -4.4%, 32 KiB lower in 17 of 20 sorted pairs;
 runs of 0.2-0.5 s, A spread 8-34%, so the direction is clear and the size is not.
@@ -2155,6 +2165,12 @@ wrapping by its period between chunks: ~190 KB for all 16, as in primesieve. Dev
 10% tail -1.3%, 1e12 -0.8%; full 1e13 343.79s -> 336.33s (0.94x primesieve).
 
 ## Output: gap encoding and the .db format
+
+**Removed 2026-12-06**, with `nth_prime`, SQLite and zstd: at the scale this sieve reaches a
+stored table costs more than sieving the range again (~0.55 bytes per prime, ~17 TB at 1e15,
+against seconds to recount a tail), so the project keeps only counting and `--print`. The code is
+in git history before that date; another output would plug in as a sink (`sinks.hpp`,
+`write_segment` per segment). The entries below record what was measured while it existed.
 
 `-o x.db` writes format 3: sieve threads take each prime's wheel index (`write_k`), encode gaps as
 wheel-index deltas, compress 65536-prime blocks with zstd level 1 and `pwrite` them to a `.blk`

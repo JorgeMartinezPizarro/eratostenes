@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
-#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -22,6 +21,7 @@
 #include "base_sieve.hpp"
 #include "colors.hpp"
 #include "cpu_cache.hpp"
+#include "platform.hpp"
 #include "presieve.hpp"
 #include "segment_sieve.hpp"
 #include "wheel.hpp"
@@ -109,17 +109,6 @@ struct SievePlan {
     }
 };
 
-// MemAvailable from /proc/meminfo, in bytes; 0 when unknown (not Linux).
-inline uint64_t mem_available_bytes() {
-    std::ifstream f("/proc/meminfo");
-    std::string key;
-    uint64_t kib = 0;
-    std::string unit;
-    while (f >> key >> kib >> unit)
-        if (key == "MemAvailable:") return kib * 1024;
-    return 0;
-}
-
 // The threads the run's memory allows. Each worker keeps its own state for
 // every base prime -- one 8-byte entry per sparse prime in its ring, about
 // as much per dense prime -- so it takes ~8 B x pi(sqrt N) (x 1.02: a
@@ -148,7 +137,7 @@ inline MemCap cap_threads_by_memory(const Options& opt, const BasePrimes& base) 
     c.per_thread = base.count * 8 * 102 / 100 + (uint64_t{16} << 20);
     c.shared = (base.bits.size() + base.rank.size()) * 8 + (uint64_t{64} << 20);
     c.from_flag = opt.max_mem_set;
-    c.budget = opt.max_mem_set ? opt.max_mem : mem_available_bytes() / 10 * 9;
+    c.budget = opt.max_mem_set ? opt.max_mem : platform::mem_available_bytes() / 10 * 9;
     if (c.budget == 0) return c;
     const uint64_t room = c.budget > c.shared ? c.budget - c.shared : 0;
     const uint64_t fit = room / c.per_thread;
@@ -278,7 +267,7 @@ inline SievePlan plan_sieve(const Options& opt, const BasePrimes& base, uint64_t
     const uint64_t small_sub = !P.sub_block_tuned && one_per_core ? P.sub_block_whole_bytes : cfg.sub_block_bytes;
     const uint64_t small_limit =
         opt.tune_small.den ? small_sub * opt.tune_small.num / opt.tune_small.den : small_sub;
-    cfg.huge_arenas = opt.huge >= 0 ? opt.huge != 0 : one_per_core;
+    cfg.huge_arenas = platform::HAS_HUGE_PAGES && (opt.huge >= 0 ? opt.huge != 0 : one_per_core);
     // With few base primes (<= 40K, sqrt(N) ~ 500K) the whole-L2 width
     // below doesn't pay: more segments cost little while the primes are
     // few, and the smaller one leaves L2 ways to the state streams. Half of
@@ -548,7 +537,8 @@ inline void print_plan(const SievePlan& P, const Options& opt, unsigned actual_t
     if (!P.wide.sparse.empty())
         std::fprintf(stderr, "  sparse ring: %s arenas%s\n",
                      cfg.huge_arenas ? "2 MiB huge-page" : "1 MiB",
-                     opt.huge >= 0 ? " (--tune huge)" : cfg.huge_arenas ? " (one thread per core)" : "");
+                     opt.huge > 0 && !platform::HAS_HUGE_PAGES ? " (--tune huge: no huge pages on this OS)"
+                     : opt.huge >= 0 ? " (--tune huge)" : cfg.huge_arenas ? " (one thread per core)" : "");
     if (P.half_l2_few_primes)
         std::fprintf(stderr, "  segment: half the whole-L2 width (one thread per core, %s base primes <= 40,000)\n",
                      format_thousands(P.base_count).c_str());

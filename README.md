@@ -1,6 +1,6 @@
 ## <img src="assets/eratostenes.jpg" alt="Eratosthenes" width="26" height="26" style="vertical-align: middle"> Eratostenes
 
-An ultra fast Sieve of Eratosthenes written in C++. It is designed to count and generate primes up to very large N (10^15+), with a compact, randomly-indexable `.db` output format for storing dense prime tables at scale.
+An ultra fast Sieve of Eratosthenes written in C++. It counts and prints the primes up to very large N, to the top of the 64-bit range, and only that: everything in it is about sieving fast.
 
 ## 💡 Intro
 
@@ -8,28 +8,45 @@ I started sieving for primes back in 2001, when I first learned to program, on m
 
 ## 🔨 Build
 
-Requires a C++20 compiler, POSIX `pwrite`/`ftruncate` (Linux or WSL; does not build as-is with MSVC/native Windows), and the SQLite3 and zstd development libraries (for `.db` output):
+Requires a C++20 compiler (GCC or Clang) and `make`, nothing else. It builds on Linux and on Windows.
+
+Linux (or WSL):
 
 ```sh
-sudo apt-get install build-essential libsqlite3-dev libzstd-dev   # Debian/Ubuntu/WSL
+sudo apt-get install build-essential
 ```
+
+Windows, natively: [MSYS2](https://www.msys2.org)'s GCC. In PowerShell:
+
+```powershell
+winget install --id MSYS2.MSYS2 -e --source winget
+```
+
+then, in the "MSYS2 UCRT64" shell (from the Start menu; run `pacman -Syu` again if it closes the window), and `make` there:
+
+```sh
+pacman -Syu
+pacman -S --needed make mingw-w64-ucrt-x86_64-gcc
+```
+
+The result is `eratostenes.exe`, linked statically: it runs on any Windows, without MSYS2. The caches come from Windows itself, so a hybrid CPU's P-cores and E-cores are told apart (WSL2 shows every core as a P-core); Windows has no transparent huge pages, so the sparse tier's buffers stay at normal pages there.
 
 `make test` additionally needs [primecount](https://github.com/kimwalisch/primecount) on `PATH` -- it's the source of truth:
 
 `make benchmark` requires [primesieve](https://github.com/kimwalisch/primesieve) on `PATH` to compare times.
 
 ```sh
-sudo apt-get install primecount-bin primesieve  # Debian/Ubuntu/WSL
+sudo apt-get install primecount-bin primesieve                  # Debian/Ubuntu/WSL
+pacman -S --needed diffutils mingw-w64-ucrt-x86_64-primecount   # MSYS2 (brings primesieve too)
 ```
 
 ```sh
-make                  # release build: -O3 -march=native -flto, plus nth_prime
+make                  # release build: -O3 -march=native -flto
 make portable         # no -march=native, for a binary you'll copy to another machine
-make debug            # ASan/UBSan, for debugging
-make test             # checks output against primecount across N and across
-                      # several parameter combinations, plus .db vs --print
+make debug            # ASan/UBSan, for debugging (Windows: no sanitizers, -O0 -g only)
+make test             # checks counts and --print against primecount and an
+                      # independent sieve, across N and parameter combinations
 make benchmark        # Count-only times against primesieve, N = 1e10..1e13
-make benchmark-io     # .db size and write throughput, N = 1e8..1e13
 make benchmark-tails  # Count-only, the last 1e11 numbers below 1e13..1e18
 make benchmark-print  # --print against primesieve --print, N = 1e8..1e10
 ```
@@ -38,12 +55,8 @@ make benchmark-print  # --print against primesieve --print, N = 1e8..1e10
 
 ```sh
 make docker                             # build the image
-make run ARGS="100b -o /output/primes.db"  # run it
+make run ARGS="100b -t 8"               # run it
 ```
-
-`make run` mounts `./output` (host) at `/output` (container); use
-`-o /output/<file>` in `ARGS` so the result lands somewhere accessible
-outside the container.
 
 ## 🚀 Usage
 
@@ -53,17 +66,13 @@ outside the container.
   N                       Upper bound (inclusive), positional (no flag --
                           primesieve-style). Accepts suffixes:
                           k=1e3  m=1e6  b=g=1e9 (short-scale billion)  t=1e12
-  -o, --output PATH.db    Store the primes in PATH.db and PATH.blk, the
-                          compact indexed database (see below)
       --print             Print the primes on stdout, one per line
-                          (without -o or --print it only counts them)
+                          (without it, it only counts them)
   -t, --threads N         Thread count (default: available cores)
   -s, --segment-width N   Numeric width per segment
                           (default: auto, sized from N and the caches)
-      --db-block-size N   Primes per compressed block in .db mode (default: 65536)
-      --zstd-level N      zstd compression level in .db mode (default: 1)
-      --start N0          Only the range [N0, N]: count it, or store or
-                          print just its primes
+      --start N0          Only the range [N0, N]: count it, or print
+                          just its primes
       --max-mem N         Memory the run may take, e.g. 8g (default: 90% of
                           the available RAM; 0 = no limit): fewer threads
                           run when they wouldn't fit (each keeps ~8 bytes
@@ -73,42 +82,9 @@ outside the container.
 
 ```sh
 ./eratostenes 10b -t 12                   # Count using 12 threads
-./eratostenes 1t -o ~/primes_1t.db        # Store in a database
-./eratostenes 1e18 --start 999999e12 -o tail.db   # Store only a range (a tail)
 ./eratostenes 1m --print > primes_1M.txt  # Print them
+./eratostenes 1e18 --start 999999e12 --print > tail.txt  # Print only a range (a tail)
 ```
-
-## 🗄️ Database
-
-`-o out.db` writes two files that travel together: `out.db`, a small SQLite index (one row per block of 65536 primes: position, count, first prime, and where the block sits in the sidecar), and `out.blk`, the gap-encoded, zstd-compressed blocks themselves, written in parallel by every sieve thread. The index stays in the MBs; the `.blk` is ~0.55 bytes per prime (~17 TB at 1e15; on ext4 a single file tops out at 16 TiB, XFS has no such limit). To query for primes you can use the `nth_prime` companion:
-
-```sh
-./nth_prime out.db 1000000           # the 1,000,000th stored prime
-./nth_prime out.db --count           # how many primes are stored (pi(limit) for a full run)
-./nth_prime out.db --count X Y       # how many lie in [X, Y]
-./nth_prime out.db --next X          # the smallest stored prime >= X, and its position
-./nth_prime out.db --range X Y       # print the primes in [X, Y]
-./nth_prime out.db --slice I J       # print the primes at positions I..J
-./nth_prime out.db --info            # range, count, first/last prime, sizes
-
-# with Docker only (the .db must be in ./output)
-make nth-prime ARGS="/output/out.db 1000000"
-```
-
-A `.db` written with `--start N0` holds only the primes of [N0, N], and its positions are relative to that range: position 1 is the first prime >= N0 (its absolute index, pi(N0 - 1), can't be known without sieving [0, N0)). X and Y must lie inside the stored range.
-
-`nth_prime` looks up the one block containing a position in the index (by `start_index`, not a table scan), reads just those bytes from the `.blk` with one `pread` and decodes that block; a value is found by a binary search over positions (~20 such lookups). Queries take a few milliseconds whatever the file's size, and printing streams the blocks in order. On the last 1e10 numbers below 1e18 (241M primes, a 148 MB `.blk`, i5-11400F): `--count` over the whole range 0.002 s against 2.0 s to sieve it again on 12 threads, `--next` 0.003 s, and printing all of it 4.0 s on one thread against 15.8 s for `primesieve -p`. It checks that the `.blk` next to the `.db` is the one it was written with (name and size).
-
-Below the results for `./eratostenes limit -o base.db`:
-
-| limit  | db size    | bit/prime |   MB/s | total(s) |
-|--------|------------|----------:|-------:|---------:|
-|1E8    | 2.47 MiB   |      3.59 |   41.1 |    0.063 |
-|1E9    | 22.74 MiB  |      3.75 |  262.0 |    0.091 |
-|1E10   | 212.06 MiB |      3.91 |  564.4 |    0.394 |
-|1E11   | 1.95 GiB   |      4.06 |  732.9 |    2.853 |
-|1E12   | 18.43 GiB  |      4.21 |  579.6 |   34.141 |
-|1E13   | 174.89 GiB |      4.34 |  470.5 |  399.110 |
 
 ## 🧮 Algorithms
 
@@ -120,8 +96,6 @@ What this project is built from, one term each — follow the link for the conce
 - [Memory pool](https://en.wikipedia.org/wiki/Memory_pool)
 - [CPU cache](https://en.wikipedia.org/wiki/CPU_cache)
 - [Load balancing](https://en.wikipedia.org/wiki/Load_balancing_(computing))
-- [Random access](https://en.wikipedia.org/wiki/Random_access) 
-- [Delta encoding](https://en.wikipedia.org/wiki/Delta_encoding)
 
 ## 📊 Benchmark
 
@@ -150,7 +124,7 @@ For more machines and results, see: [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
 ## ✅ Validation
 
-`make test` checks pi(N) and primes by position against [primecount](https://github.com/kimwalisch/primecount) across several N and parameter combinations (threads, segment width, cache-size overrides, `.db` block size, zstd level), and checks `.db` output against `--print` position by position.
+`make test` checks pi(N) and primes by position against [primecount](https://github.com/kimwalisch/primecount) across several N and parameter combinations (threads, segment width, cache-size overrides, tier cutoffs), every printed prime up to 2e6 against an independent sieve, and that no combination changes a byte of `--print`.
 
 ## 🏛️ License
 

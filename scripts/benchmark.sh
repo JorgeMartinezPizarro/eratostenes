@@ -13,8 +13,6 @@
 #      project recommends running with, so that's what gets benchmarked. Set
 #      SEGMENT to force a specific width instead.
 #
-# The .db I/O sweep is scripts/benchmark_io.sh (make benchmark-io).
-#
 # Usage: ./scripts/benchmark.sh
 # Env overrides:
 #   THREADS  thread count for both programs (default: nproc -- an

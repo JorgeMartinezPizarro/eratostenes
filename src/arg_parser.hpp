@@ -1,8 +1,7 @@
 #pragma once
 // Command-line argument parsing: sizes with suffixes (k/m/b/g/t), thread
-// count, the .db path or --print (neither: count only), segment width,
-// --tune knobs. The automatic sizes are decided later, in tuning.hpp
-// (plan_sieve).
+// count, --print (or count only), segment width, --tune knobs. The automatic
+// sizes are decided later, in tuning.hpp (plan_sieve).
 
 #include <algorithm>
 #include <cctype>
@@ -12,16 +11,11 @@
 #include <string>
 #include <thread>
 
-#include <zstd.h>
-
-#include "block_file.hpp" // has_db_suffix
-
 struct Options {
     uint64_t limit = 0;                 // N: sieve up to N (inclusive)
     unsigned threads = 0;                // 0 => auto (hardware_concurrency)
-    // -o/--output: the .db to write (its PATH must end in .db). --print: the
-    // primes on stdout, one per line. Neither (the default): count only.
-    std::string output;
+    // --print: the primes on stdout, one per line. Without it (the default):
+    // count only.
     bool print = false;
     // -s: numeric width per segment, used as given (tuning.hpp only rounds
     // it to whole words, and to a power of 2 in bytes for the sparse ring).
@@ -29,11 +23,6 @@ struct Options {
     uint64_t segment_width = 0;
     bool segment_width_set = false;      // true once -s/--segment-width is parsed
     bool show_help = false;
-
-    // .db only (SQLite + zstd gap encoding, see gap_block_sink.hpp /
-    // sqlite_prime_store.hpp).
-    uint64_t db_block_size = 65536;      // primes per compressed block
-    int zstd_level = 1;                  // docs/RESEARCH.md#--zstd-level-default-1-kept-2026-09-28
 
     // --l2-bytes / --l1-bytes: the cache sizes to use instead of sysfs's
     // (cpu_cache.hpp), 0 = detect. For a container or VM whose sysfs is
@@ -152,31 +141,12 @@ inline uint64_t parse_size(const std::string& raw) {
 inline constexpr uint64_t MAX_LIMIT = UINT64_MAX - 16 * (uint64_t{1} << 32);
 inline std::string max_limit_text() { return std::to_string(MAX_LIMIT) + " = 2^64 - 2^32 * 16"; }
 
-// --db-block-size bounds: each writer thread buffers ~10 bytes per prime of a
-// block (GapBlockSink), and nth_prime decodes a whole block per query.
-inline constexpr uint64_t MAX_DB_BLOCK_SIZE = uint64_t{1} << 22;
-
 // -s bound: a 16 MiB segment, the widest the tiers support (segment_sieve.hpp's
 // MAX_SEG_K_WIDTH, 2^27 wheel indices of 30/8 numbers each).
 inline constexpr uint64_t MAX_SEGMENT_WIDTH = (uint64_t{1} << 27) / 8 * 30;
 // --l1-bytes / --l2-bytes bound: far above any cache, low enough that the
 // sizes derived from them (32 x L1d, in bits) can't overflow.
 inline constexpr uint64_t MAX_CACHE_BYTES = uint64_t{1} << 30;
-
-// Strict signed integer for --zstd-level, within zstd's own range
-// (ZSTD_minCLevel()..ZSTD_maxCLevel(), negative levels being zstd's fast
-// modes).
-inline int parse_zstd_level(const std::string& v) {
-    const size_t digits = v.size() - (!v.empty() && v[0] == '-' ? 1 : 0);
-    if (digits == 0 || digits > 7 ||
-        !std::all_of(v.begin() + (v.size() - digits), v.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)); }))
-        throw std::runtime_error("invalid zstd level: " + v);
-    const int level = std::stoi(v);
-    if (level < ZSTD_minCLevel() || level > ZSTD_maxCLevel())
-        throw std::runtime_error("zstd level out of range: " + v + " (" + std::to_string(ZSTD_minCLevel()) + ".." +
-                                 std::to_string(ZSTD_maxCLevel()) + ")");
-    return level;
-}
 
 // Strict unsigned count for -t (std::stoul alone would wrap "-1").
 inline unsigned parse_threads(const std::string& v) {
@@ -244,31 +214,22 @@ inline void print_usage(const char* prog) {
         "Usage: %s N [options]\n"
         "\n"
         "Segmented, parallel Sieve of Eratosthenes. By default it only counts\n"
-        "the primes up to N (inclusive). With -o it stores them in a compact\n"
-        "indexed database (PATH.db, an SQLite index, and PATH.blk, the gaps\n"
-        "between consecutive primes 1-byte encoded and zstd-compressed in\n"
-        "blocks), queryable by position or value with the nth_prime binary.\n"
-        "With --print it prints them on stdout, one per line.\n"
+        "the primes up to N (inclusive). With --print it prints them on\n"
+        "stdout, one per line.\n"
         "\n"
         "Options:\n"
         "  N                      Upper limit. Accepts k/m/b/g/t suffixes\n"
         "                         (b = g = billion = 1e9) and 1e11-style\n"
         "                         notation. E.g. 100b = 1e11.\n"
-        "  -o, --output PATH.db   Write the primes to PATH.db and PATH.blk\n"
-        "                         (see above)\n"
         "      --print            Print the primes on stdout, one per line\n"
         "  -t, --threads N        Number of threads (default: available cores)\n"
         "  -s, --segment-width N  Numeric width of each segment\n"
         "                         (default: auto, derived from N and the L2;\n"
         "                         at most 503316480, a 16 MiB segment)\n"
-        "      --db-block-size N  Primes per compressed block in .db mode\n"
-        "                         (default: 65536; at most 4194304)\n"
-        "      --zstd-level N     zstd compression level in .db mode\n"
-        "                         (default: 1)\n"
         "      --l2-bytes N       Force the L2 size used for the automatic\n"
-        "                         segment width (default: auto-detected via\n"
-        "                         /sys; use it if detection fails, e.g.\n"
-        "                         inside a container)\n"
+        "                         segment width (default: auto-detected, from\n"
+        "                         Linux sysfs or Windows; use it if detection\n"
+        "                         fails or lies, e.g. in a container or VM)\n"
         "      --l1-bytes N       Force the L1 (data) size used for the small\n"
         "                         primes' sub-block (same case as --l2-bytes)\n"
         "      --max-mem N        Memory the run may take, in bytes, e.g. 8g\n"
@@ -280,9 +241,8 @@ inline void print_usage(const char* prog) {
         "Ranges and benchmarking:\n"
         "      --start N0         Sieve only [N0, N]: the count is that range's,\n"
         "                         not pi(N). E.g. N = 1e15 with\n"
-        "                         --start 990e12 is the last 1%%. With -o or\n"
-        "                         --print, only those primes (in a .db, their\n"
-        "                         positions start at the first prime >= N0)\n"
+        "                         --start 990e12 is the last 1%%. With --print,\n"
+        "                         only those primes\n"
         "      --debug-idle       Print how far apart the threads finished\n"
         "\n"
         "Fine tuning (--tune key=value, repeatable; see docs/RESEARCH.md):\n"
@@ -303,11 +263,10 @@ inline void print_usage(const char* prog) {
         "\n"
         "Examples:\n"
         "  %s 100b -t 12\n"
-        "  %s 100b -o primes_100b.db -t 12\n"
         "  %s 1000000 --print > primes_1M.txt\n"
         "  %s 1e15 --start 990e12 --debug-idle\n"
-        "  %s 1e18 --start 999999e12 -o tail.db\n",
-        prog, prog, prog, prog, prog, prog);
+        "  %s 1e18 --start 999999e12 --print > tail.txt\n",
+        prog, prog, prog, prog, prog);
 }
 
 inline Options parse_args(int argc, char** argv) {
@@ -322,8 +281,6 @@ inline Options parse_args(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "-h" || a == "--help") {
             opt.show_help = true;
-        } else if (a == "-o" || a == "--output") {
-            opt.output = need_value(i, a.c_str());
         } else if (a == "--print") {
             opt.print = true;
         } else if (a == "-t" || a == "--threads") {
@@ -335,14 +292,6 @@ inline Options parse_args(int argc, char** argv) {
             if (opt.segment_width > MAX_SEGMENT_WIDTH)
                 throw std::runtime_error("-s too large: " + v + " (at most " + std::to_string(MAX_SEGMENT_WIDTH) +
                                          ", a 16 MiB segment)");
-        } else if (a == "--db-block-size") {
-            const std::string v = need_value(i, a.c_str());
-            opt.db_block_size = parse_size(v);
-            if (opt.db_block_size == 0 || opt.db_block_size > MAX_DB_BLOCK_SIZE)
-                throw std::runtime_error("--db-block-size out of range: " + v + " (1 to " +
-                                         std::to_string(MAX_DB_BLOCK_SIZE) + " primes per block)");
-        } else if (a == "--zstd-level") {
-            opt.zstd_level = parse_zstd_level(need_value(i, a.c_str()));
         } else if (a == "--max-mem") {
             opt.max_mem = parse_size(need_value(i, a.c_str()));
             opt.max_mem_set = true;
@@ -386,10 +335,6 @@ inline Options parse_args(int argc, char** argv) {
     if (opt.start >= opt.limit && opt.start != 0)
         throw std::runtime_error("--start must be below N (" + std::to_string(opt.start) + " >= " +
                                  std::to_string(opt.limit) + ")");
-    if (!opt.output.empty() && !has_db_suffix(opt.output))
-        throw std::runtime_error("-o writes a database: '" + opt.output +
-                                 "' must end in .db (--print prints the primes as text)");
-    if (!opt.output.empty() && opt.print) throw std::runtime_error("-o and --print can't be combined");
     if (opt.threads == 0) {
         opt.threads = std::max(1u, std::thread::hardware_concurrency());
     }

@@ -4,7 +4,7 @@
 
 ## Intel Core Ultra 7 255HX
 
-Intel Core Ultra 7 255HX (Arrow Lake, 2025), 32 GB. 20 threads (1 per core); L1d 768 KiB (20 instances); L2 36 MiB (11 instances); L3 36 MiB.
+Intel Core Ultra 7 255HX (Arrow Lake, 2025), 32 GB. 20 threads (1 per core); L1d 768 KiB (20 instances); L2 36 MiB (11 instances); L3 30 MiB.
 
 | N | eratostenes | primesieve | ratio |
 |---|---:|---:|---:|

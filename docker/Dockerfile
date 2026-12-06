@@ -4,9 +4,6 @@
 # a "make portable" (ver Makefile) para no arriesgar SIGILL en la CPU de
 # destino.
 FROM gcc:13-bookworm AS builder
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        libsqlite3-dev libzstd-dev \
-    && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY Makefile ./
 COPY src ./src
@@ -25,7 +22,7 @@ RUN make
 # 2026-10-06. Only the statically linked CLI is installed, into
 # /usr/local/bin (ahead of /usr/bin on PATH): primecount-bin below links
 # against bookworm's libprimesieve11, which is left alone.
-# primecount-bin is what scripts/test.sh checks pi(N)/nth-prime against
+# primecount-bin is what scripts/test.sh checks pi(N) against
 # instead of hardcoded constants -- required for `make test` to even start.
 # linux-perf: per-tier cycle profiling on machines where perf only exists
 # inside Docker (the production server); needs `--cap-add SYS_ADMIN` at
@@ -49,15 +46,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY ./scripts ./scripts
 CMD ["make", "test"]
 
-# The runtime image: just the two binaries. The last stage, so a plain
-# `docker build .` produces it; docker-compose.yml pins it with `target:`
-# anyway.
+# The runtime image: just the binary (libgcc and libstdc++ are linked in
+# statically, see the Makefile). The last stage, so a plain `docker build .`
+# produces it; docker-compose.yml pins it with `target:` anyway.
 FROM debian:bookworm-slim AS eratostenes
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        libsqlite3-0 libzstd1 \
-    && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /src/eratostenes /usr/local/bin/eratostenes
-COPY --from=builder /src/nth_prime /usr/local/bin/nth_prime
-WORKDIR /output
 ENTRYPOINT ["/usr/local/bin/eratostenes"]
 CMD ["--help"]
