@@ -134,6 +134,12 @@ What is in the code today, by the day it went in:
   the project is the sieve alone (count and `--print`), with no dependency beyond a C++20 compiler.
   Native Windows builds (MSYS2; Windows 7 with MinGW's msvcrt), and the [first AMD](#first-amd-zen-4c-the-lead-is-the-smt-siblings-measured-2026-12-06):
   Zen 4c counts 0.88-0.91x with all threads, 1.09-1.25x with one per core.
+
+- **2026-12-07**: one thread per core on an SMT core [takes the core's whole L2](#one-thread-per-core-on-an-smt-core-the-whole-l2-was-the-siblings-half-kept-2026-12-07),
+  not one sibling's half: full counts -13..-15% at 1e11 and -9..-11% at 1e12 on the Macs, -12.5% at
+  1e11 on one thread of the dev PC (1.17x -> ~1.0x primesieve 13.0); all-thread runs unchanged.
+  The few-primes halving now stops at 20,000 base primes (N ~ 5e10): 1e11 takes the whole L2, -1..-2%
+  on the laptops.
 ## Contents
 
 - [Small and med64 tiers](#small-and-med64-tiers)
@@ -1586,7 +1592,7 @@ Dev PC, `perf record -e cycles:u`, by tier:
 `plan_sieve` (src/tuning.hpp) derives every width from sysfs. The base segment is half of
 cpu0's L2 (the smallest per-CPU L2 share on a hybrid), capped at 32 x L1d; doubled once a
 base prime would be sparse, under `max(16 x L1d, min(32 x L1d, L2 per thread))`; without a
-sparse tier and with one thread per core, the whole L2 share (half of it with <= 40K base
+sparse tier and with one thread per core, the core's whole L2 (half of it with <= 20K base
 primes). Then the power-of-2 fixup and a narrow segment for the chunks below narrow^2. The
 sub-block is half the largest L1d, all of it with one thread per core.
 
@@ -1780,6 +1786,97 @@ The i5-3470 rule of 2026-10-04 (half the L2 while the base primes are <= 40K, ga
 KiB (half its 1.5 MiB auto) -3.3% (3/3), 1 MiB -1.7%; the Xeon @ 2.80GHz a tie. Rule: one
 thread per core, no sparse tier, base primes <= 40K: the base is `min(L2 share, 32 x L1d) /
 2`, on any L2. `--l2-bytes` stands in for the share here, so test.sh forces both branches.
+The threshold went down to 20K on 2026-12-07 ([below](#one-thread-per-core-on-an-smt-core-the-whole-l2-was-the-siblings-half-kept-2026-12-07)).
+
+### One thread per core on an SMT core: the "whole L2" was the sibling's half (kept, 2026-12-07)
+
+Per-tier profile against primesieve 13.0 on the dev PC (i5-11400F, WSL; 94fdd10 built with `-g`,
+`perf record` for each event's split by function, `perf stat` x3 interleaved for the totals),
+cycles:u, G, ours / primesieve's:
+
+| | small / EratSmall | med64 + medium / EratMedium | sparse / EratBig | pre-sieve | total |
+|---|---:|---:|---:|---:|---:|
+| 1e11, one thread | 22.7 / 22.9 | 16.9 / 11.4 | -- | 3.2 / 2.1 | 43.4 / 37.1 |
+| last 1e11 below 1e13, 6 threads | 34.5 / 34.7 | 52.0 / 25.6 | 7.1 / 42.0 | 3.9 / 2.7 | 97.9 / 107.3 |
+| the same, 12 threads | 39.3 / 58.4 | 86.4 / 37.4 | 5.4 / 65.8 | 5.1 / 4.1 | 136.9 / 169.4 |
+| last 1e11 below 1e17, 6 threads | 33.7 / 34.8 | 55.3 / 30.4 | 96.1 / 169.3 | 4.2 / 3.3 | 190.4 / 243.5 |
+
+Only the small tier lines up (both stop at the 48 KiB L1d, 5,013 primes with one thread per
+core); the others cut at different primes (EratMedium stops at 1.5x its sieve).
+- One thread per core, the small tier ties EratSmall. At 12 threads EratSmall costs 58.4G against
+  34.7G at 6 (L1 fills 8.7G against 4.5G): its cutoff is the whole L1d whatever the threads, ours
+  halves under SMT. That is part of why the sibling thread is ours.
+- At 1e11 on one thread the gap (6.3G) is med64 + medium (+5.5G) and the pre-sieve (+1.1G; L1
+  fills 0.92G against 0.29G). med64 misses one branch per prime per segment, the exit of its
+  checked loop: 277.6M against 10,846 primes x 25,432 segments = 275.8M visits (EratMedium 71.8M
+  in all). The segment was 128 KiB (3,932,160 numbers), a quarter of this core's 512 KiB L2.
+- Why: with one thread per core the base comes from `min_l2_share`, the L2 divided among its
+  logical CPUs. On an SMT core that is the sibling's half (256 KiB here) even with the sibling
+  idle, and with at most 40K base primes it is halved again. The whole-L2 rule was measured on
+  cores without SMT (Xeon @ 2.80GHz, Emerald Rapids, i5-3470), where the share is the core's L2.
+
+Full counts, `-s` against the automatic segment, means of 3 interleaved rounds (two sweeps for
+512 KiB at 1e11 and 1e12), counts equal:
+
+| cycles:u, G | auto | 256 KiB | 512 KiB | 1 MiB | primesieve 13.0 |
+|---|---:|---:|---:|---:|---:|
+| 1e10, one thread | 2.97 (128 KiB) | 2.98 | 2.88 | 2.93 | 2.66 |
+| 1e11, one thread | 43.45 (128 KiB) | 38.00 | 36.73 / 37.33 | 38.78 | 37.1 / 38.26 |
+| 1e11, 6 threads | 58.64 (128 KiB) | | 52.65 | 57.39 | 57.55 |
+| 1e12, 6 threads | 744.54 (256 KiB) | | 668.23 / 677.92 | 688.64 | 774.35 |
+
+The core's whole L2 (512 KiB) is best in every row: -14..-15% at 1e11 on one thread (wall 10.08 ->
+8.74 s; 1.17x primesieve -> 0.98-0.99x), -10% at 1e11 and 1e12 on 6 threads (1e12 wall 31.5 ->
+26.9 s; 0.96x -> 0.87-0.88x), -3% at 1e10 (still 1.08x there). 1 MiB is past it. Branch misses
+fall with the visits (501M -> 251M at 1e11 on one thread).
+
+**Kept:** with one thread per core the base comes from the smallest L2 per core (`min_l2_core`
+in `plan_sieve`: each CPU's share times the CPUs on its L1d, its SMT siblings); the few-primes
+halving then takes half of that. The three laptops, 94fdd10 against the change, full counts,
+cycles:u means of 3 interleaved rounds (2 at 1e12 on one thread), counts equal, `make test` 105 OK
+on each, the Macs' fans at max:
+
+| cycles:u | i7-4770HQ (4 cores) | i7-620M (2 cores) | i5-1235U (control) |
+|---|---:|---:|---:|
+| 1e10, one per core | -6.0% (64 -> 128 KiB) | -5.3% | tie (same plan) |
+| 1e11, one per core | -14.0% | -13.4% | tie |
+| 1e11, one thread | -13.2% | -14.8% | tie |
+| 1e12, one per core | -10.4% (128 -> 256 KiB) | -- | -- |
+| 1e12, one thread | -9.0% | -11.1% | -- |
+
+Wall moves the same: the 4770HQ 22.73 -> 19.72 s at 1e11 on one thread, 70.30 -> 63.00 s at 1e12 on
+4; the 620M 280.7 -> 249.8 s at 1e12 on one thread. On the Macs' one thread at 1e12 the old 128 KiB
+segment also put 55,498 primes in the sparse tier (the L3 gate's octave margin); the new 256 KiB has
+none. The 1235U's smallest L2 per core is its E-core cluster's 512 KiB either way: the same plan,
+a tie (walls 4.65 / 4.65 s, 8.42 / 8.44 s). All-thread runs and the sparse regime (1e13 tails) keep
+their startup lines. The dev PC was busy; the sweep above already ran its new widths through
+`-s`: 256 KiB at 1e11 on one thread, -12.5% (38.00G), 512 KiB at 1e12 on 6, -10%. It reaches the
+SMT machines that aren't hybrids, run one thread per core: the dev PC, the Macs, and Zen 4c at
+`-t 8` (1 MiB of L2 per core, a 512 KiB share; its counts lost 1.09-1.20x there, not re-measured).
+A hybrid's smallest L2 per core is its E-cluster's share (the i5-1235U and i5-13500: unchanged).
+
+The few-primes halving (then <= 40K base primes), the core's whole L2 (`-s`) against the new auto
+(half of it), cycles:u, one thread per core / one thread. 1e10-5e10: medians of 5 interleaved
+rounds, walls agree; 1e11: the means of 3 from the runs above (wall on the i5-1235U):
+
+| whole L2 vs half (+ = the half is faster) | base primes | i7-4770HQ | i7-620M | i5-1235U |
+|---|---:|---:|---:|---:|
+| 1e10 | 9,592 | +2.1 / +1.6% | +1.6 / +1.5% | +0.5 / +0.9% |
+| 2e10 | 13,132 | +1.4 / +1.3% | +2.8 / +1.6% | +1.0 / +1.1% |
+| 3e10 | 15,769 | +1.0 / +0.8% | +1.2 / +1.6% | +1.1 / +1.1% |
+| 5e10 | 19,910 | 0.0 / +0.1% | +1.0 / +0.8% | +0.8 / +0.2% |
+| 1e11 | 27,293 | -1.2 / -1.6% | -0.9 / -1.0% | -2.0 / -1.8% |
+
+The half wins up to 5e10 on the three laptops, by less as the primes grow, and loses at 1e11
+on all of them; the dev PC took the whole L2 at 1e10 too (-3.4%) and at 1e11 (-1.8..-3.3%), one
+thread each, before it went busy. **Threshold lowered to 20,000 base primes**
+(`HALF_L2_MAX_BASE_PRIMES`, sqrt(N) ~ 225K, N ~ 5e10): 1e10-5e10 keep the half, 1e11 and up take
+the whole L2 (startup lines checked at 5e10 and 1e11 on the three laptops; `make test` 106 OK on
+each, the new case pins 1e11's 27,293 primes to the whole L2). Between 5e10 and 1e11 is not
+measured. In October the half won at 1e11 on the i5-3470 and Emerald Rapids (-4.8%, -3.3%),
+before the small tier went by whole turns. The i5-3470 has turned over since: under Windows 7,
+the half (`-s 3932160`) is slower than the new auto at 1e11 (the user's run; times not
+recorded). Emerald Rapids is not re-measured.
 
 ### Windows native against WSL2 and Linux: the 255HX, the i5-11400F and the i5-3470 (measured, open, 2026-12-06)
 
@@ -2396,6 +2493,9 @@ Where the time still goes, and what nothing measured so far has fixed:
   12.18 there); with all threads we stay at 0.71-0.92x. 13.0 crosses off whole mod-30 wheel turns
   with an overflow area; the same in our small tier (`ERA_S30A`) takes it to 1.05-1.17x
   ([entry](#small-tier-by-whole-mod-30-turns-the-spill-in-the-next-sub-block-the-cutoff-up-to-the-whole-sub-block-kept-2026-12-01)).
+  On an SMT core most of it was the segment: one thread per core got the sibling's half of the
+  L2; the core's L2 takes 1e11 on one thread from 1.17x to ~1.0x of 13.0 on the dev PC, -13..-15%
+  on the Macs ([entry](#one-thread-per-core-on-an-smt-core-the-whole-l2-was-the-siblings-half-kept-2026-12-07)).
 - **med64 is 50-64% of the cycles at 1e13-1e14 on every machine**, bound by
   L1 misses, with no lever found
   ([i5-3470 profile](#i5-3470-profile-at-1e12-the-med64-tier-over-the-whole-l2-segment-is-59-of-the-cycles-open-2026-10-04)).
@@ -2424,4 +2524,6 @@ Where the time still goes, and what nothing measured so far has fixed:
   server and the laptops, not on the dev PC, which short A/B windows can
   confuse with a code effect
   ([entry](#two-power-regimes-on-every-machine-burst-and-sustained-open-2026-10-04)).
-- **No AMD or ARM machine** has been measured.
+- **One AMD, no ARM**: Zen 4c only
+  ([entry](#first-amd-zen-4c-the-lead-is-the-smt-siblings-measured-2026-12-06)); no ARM machine
+  has been measured.

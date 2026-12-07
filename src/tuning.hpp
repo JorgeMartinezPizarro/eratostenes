@@ -28,6 +28,10 @@
 
 static_assert(MAX_SEGMENT_WIDTH / 30 * 8 == MAX_SEG_K_WIDTH, "-s's bound is the widest segment");
 
+// One thread per core, no sparse tier: up to this many base primes the base
+// segment is half the core's whole-L2 width (plan_sieve).
+constexpr uint64_t HALF_L2_MAX_BASE_PRIMES = 20000;
+
 // What main() decides once for a run and the workers read: sizes the tiers
 // are built with and the scheduler's knobs. Set from the detected caches,
 // the thread count and --tune (see main()).
@@ -186,11 +190,20 @@ inline SievePlan plan_sieve(const Options& opt, const BasePrimes& base, uint64_t
     // Skipped when the user forced a value (-s, --l2-bytes, --l1-bytes) or
     // detection found nothing.
     const CpuCacheTopology topo = detect_cpu_cache_topology();
-    // Smallest L2 share per hardware thread (0: undetected); the whole-L2
-    // base, the segment ceiling and the sparse cutoff below use it too.
-    uint64_t min_l2_share = 0;
-    for (uint64_t s : topo.l2_share)
-        if (s && (min_l2_share == 0 || s < min_l2_share)) min_l2_share = s;
+    // Smallest L2 share per hardware thread (0: undetected); the segment
+    // ceiling and the sparse cutoff below use it too. And the smallest L2
+    // per physical core: the share times the CPUs on that core's L1d (its
+    // SMT siblings), what one thread per core has to itself -- the
+    // whole-L2 base below.
+    uint64_t min_l2_share = 0, min_l2_core = 0;
+    for (size_t c = 0; c < topo.l2_share.size(); ++c) {
+        const uint64_t s = topo.l2_share[c];
+        if (!s) continue;
+        const int siblings = c < topo.l1_sharers.size() && topo.l1_sharers[c] > 0 ? topo.l1_sharers[c] : 1;
+        const uint64_t core = s * static_cast<uint64_t>(siblings);
+        if (min_l2_share == 0 || s < min_l2_share) min_l2_share = s;
+        if (min_l2_core == 0 || core < min_l2_core) min_l2_core = core;
+    }
     if (!opt.segment_width_set && !opt.l2_bytes_override && !topo.l2_share.empty() && topo.l2_share[0] &&
         min_l2_share < topo.l2_share[0])
         seg_k_width = seg_k_width_from_l2_bytes(min_l2_share);
@@ -268,24 +281,29 @@ inline SievePlan plan_sieve(const Options& opt, const BasePrimes& base, uint64_t
     const uint64_t small_limit =
         opt.tune_small.den ? small_sub * opt.tune_small.num / opt.tune_small.den : small_sub;
     cfg.huge_arenas = platform::HAS_HUGE_PAGES && (opt.huge >= 0 ? opt.huge != 0 : one_per_core);
-    // With few base primes (<= 40K, sqrt(N) ~ 500K) the whole-L2 width
-    // below doesn't pay: more segments cost little while the primes are
-    // few, and the smaller one leaves L2 ways to the state streams. Half of
-    // the whole-L2 width then, on any one-per-core machine. See
+    // With few base primes (<= HALF_L2_MAX_BASE_PRIMES = 20K, sqrt(N) ~ 225K,
+    // N ~ 5e10) the whole-L2 width below doesn't pay: more segments cost
+    // little while the primes are few, and the smaller one leaves L2 ways to
+    // the state streams. Half of the whole-L2 width then, on any one-per-core
+    // machine. See
     // docs/RESEARCH.md#half-the-whole-l2-width-with-few-base-primes-on-every-one-per-core-machine-kept-2026-10-06
-    constexpr uint64_t HALF_L2_MAX_BASE_PRIMES = 40000;
+    // and, for the threshold,
+    // docs/RESEARCH.md#one-thread-per-core-on-an-smt-core-the-whole-l2-was-the-siblings-half-kept-2026-12-07.
     if (!opt.segment_width_set && sparse_regime) {
         seg_k_width *= 2;
     } else if (!opt.segment_width_set && one_per_core) {
         // No sparse tier and a core to itself: the base segment is the
-        // thread's whole L2 share, not half of it (the half is an HT
-        // sibling's), within 32 x L1d -- every base prime is dense here and
-        // the medium tier pays per prime per segment. --l2-bytes stands in
-        // for the detected share. See
-        // docs/RESEARCH.md#whole-l2-base-segment-one-thread-per-core-no-sparse-tier-kept-2026-10-03.
-        const uint64_t l2_thread = opt.l2_bytes_override ? opt.l2_bytes_override : min_l2_share;
-        if (l2_thread) {
-            const uint64_t whole_k = std::min(l2_thread, 32 * l1_max) * 8 / 64 * 64;
+        // core's whole L2, not half of it (the half is an HT sibling's, idle
+        // here), within 32 x L1d -- every base prime is dense here and the
+        // medium tier pays per prime per segment (med64 a mispredicted exit
+        // per prime per segment). --l2-bytes stands in for the core's L2.
+        // See
+        // docs/RESEARCH.md#whole-l2-base-segment-one-thread-per-core-no-sparse-tier-kept-2026-10-03
+        // and, for an SMT core,
+        // docs/RESEARCH.md#one-thread-per-core-on-an-smt-core-the-whole-l2-was-the-siblings-half-kept-2026-12-07.
+        const uint64_t l2_one = opt.l2_bytes_override ? opt.l2_bytes_override : min_l2_core;
+        if (l2_one) {
+            const uint64_t whole_k = std::min(l2_one, 32 * l1_max) * 8 / 64 * 64;
             if (base.count <= HALF_L2_MAX_BASE_PRIMES) {
                 seg_k_width = std::max<uint64_t>(64, whole_k / 2 / 64 * 64);
                 P.half_l2_few_primes = true;
@@ -498,7 +516,7 @@ inline void print_plan(const SievePlan& P, const Options& opt, unsigned actual_t
                      static_cast<unsigned long long>(opt.tune_subblock.num),
                      static_cast<unsigned long long>(opt.tune_subblock.den));
     if (P.whole_l2_base)
-        std::fprintf(stderr, "  segment: whole L2 per thread (%u threads <= %u cores, no sparse tier)\n",
+        std::fprintf(stderr, "  segment: whole L2 per core (%u threads <= %u cores, no sparse tier)\n",
                      opt.threads, P.l1_big_cores);
     if (P.seg_l1_capped_k)
         std::fprintf(stderr, "  segment: %llu KiB instead of %llu KiB (cap: 32 x L1d; half of an L2 of %llu KiB)\n",
@@ -540,8 +558,8 @@ inline void print_plan(const SievePlan& P, const Options& opt, unsigned actual_t
                      opt.huge > 0 && !platform::HAS_HUGE_PAGES ? " (--tune huge: no huge pages on this OS)"
                      : opt.huge >= 0 ? " (--tune huge)" : cfg.huge_arenas ? " (one thread per core)" : "");
     if (P.half_l2_few_primes)
-        std::fprintf(stderr, "  segment: half the whole-L2 width (one thread per core, %s base primes <= 40,000)\n",
-                     format_thousands(P.base_count).c_str());
+        std::fprintf(stderr, "  segment: half the whole-L2 width (one thread per core, %s base primes <= %s)\n",
+                     format_thousands(P.base_count).c_str(), format_thousands(HALF_L2_MAX_BASE_PRIMES).c_str());
     if (opt.tune_small.den)
         std::fprintf(stderr, "  small cutoff: %llu/%llu of the sub-block (--tune small)\n",
                      static_cast<unsigned long long>(opt.tune_small.num),

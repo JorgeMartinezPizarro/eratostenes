@@ -317,10 +317,15 @@ detection can't be trusted) rather than a fixed guess:
   Desktop's VM reports the host's L3 as a private L2 per vCPU and chose a
   2 MiB segment on a 256 KiB-L2 core, 2.14x primesieve. Below the
   sparse regime, when each thread has a core to itself (no SMT, or `-t` at
-  or below the core count), the base segment is the **whole** L2 share (within
-  32 x L1d) rather than half: the half is the hyperthread sibling's share, and
-  with every base prime dense the medium tier's per-segment cost dominates
-  (-8..-13% at 1e13 on a 2-vCPU Xeon with 1 MiB L2 per vCPU). The startup log
+  or below the core count), the base segment is the core's **whole** L2 (within
+  32 x L1d) rather than half: the half is the hyperthread sibling's share, idle
+  here, and with every base prime dense the medium tier's per-segment cost
+  dominates (-8..-13% at 1e13 on a 2-vCPU Xeon with 1 MiB L2 per vCPU; -14% at
+  1e11 on one thread of the i5-11400F, whose 512 KiB L2 the rule had taken as
+  the 256 KiB share of one SMT sibling). With at most 20,000 base primes
+  (N up to ~5e10) it takes half of that instead: more segments cost little
+  while the primes are few (+1..+3% for the whole L2 at 1e10-3e10 on the
+  laptops; at 1e11, 27,293 primes, the whole L2 wins). The startup log
   says when either rule applies. No segment is ever wider than 16 MiB, the widest
   the tiers' packed state supports (`-s` above it is an error; forced cache sizes
   that would ask for more are cut down to it).
