@@ -7,7 +7,9 @@
 # and instructions:u (what docs/RESEARCH.md trusts over wall time on a busy
 # machine) next to the sieve's own `total:` wall time; elsewhere wall time
 # only. The interleaving cancels a slow drift of the host, the per-run rows
-# show a fast one.
+# show a fast one. Each N gets one row per pair (A, B and B against A for
+# every metric) and the comparisons; a summary closes the run, one line per
+# N and the geometric mean of B/A. Green: B lower (faster); red: B higher.
 #
 # Two configurations of the current build:
 #   B="--tune sparse=1/2" make benchmark-ab
@@ -25,7 +27,8 @@
 #      (default nproc), REPS (default 3), EVENTS (default
 #      cycles:u,instructions:u, at most two), PERF=0 (wall time even where
 #      perf works), WARMUP (seconds of sieving before the first pair,
-#      default 30; 0 = none; see warm_up in scripts/lib.sh)
+#      default 30; 0 = none; see warm_up in scripts/lib.sh), NO_COLOR /
+#      FORCE_COLOR (colors off / on; by default on a terminal only)
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -69,21 +72,47 @@ fi
 E1=${EVENTS%%,*}
 E2=""; [ "$E1" != "$EVENTS" ] && E2=${EVENTS#*,}
 
+# Colors as in src/colors.hpp: on a terminal unless NO_COLOR is set;
+# FORCE_COLOR turns them on anyway. Green: B lower (faster); red: B higher.
+if [ -z "${NO_COLOR:-}" ] && { [ -t 1 ] || [ "${FORCE_COLOR:-0}" != 0 ]; }; then
+    C_RESET=$'\033[0m' C_BOLD=$'\033[1m' C_DIM=$'\033[2m' C_LABEL=$'\033[36m'
+    C_HEAD=$'\033[1;33m' C_GOOD=$'\033[32m' C_BAD=$'\033[31m' C_WARN=$'\033[33m'
+else
+    C_RESET="" C_BOLD="" C_DIM="" C_LABEL="" C_HEAD="" C_GOOD="" C_BAD="" C_WARN=""
+fi
+
 bash scripts/machine_info.sh "$THREADS" "last ${WIDTH_IN} below each N, A/B x$REPS, $( [ $HAVE_PERF = 1 ] && echo "perf stat $EVENTS + wall" || echo "wall time only" )"
-echo "A: $BIN_A ($(md5sum < "$BIN_A" | cut -c1-8)) ${A_CFG:-auto}"
-echo "B: $BIN_B ($(md5sum < "$BIN_B" | cut -c1-8)) ${B_CFG:-auto}"
+echo "${C_LABEL}A:${C_RESET} $BIN_A ($(md5sum < "$BIN_A" | cut -c1-8)) ${A_CFG:-auto}"
+echo "${C_LABEL}B:${C_RESET} $BIN_B ($(md5sum < "$BIN_B" | cut -c1-8)) ${B_CFG:-auto}"
 [ $HAVE_PERF = 1 ] && echo "perf_event_paranoid: $(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo ?)"
 # The sum over core types moves with where the threads land (6-21% between
 # runs of one binary on the i5-13500, against 0.6-3.8% in wall time).
-[ $HAVE_PERF = 1 ] && [ -d /sys/bus/event_source/devices/cpu_core ] &&
+HYBRID=0
+if [ $HAVE_PERF = 1 ] && [ -d /sys/bus/event_source/devices/cpu_core ]; then
+    HYBRID=1
     echo "hybrid CPU: the events add P- and E-core counts and move with thread placement; judge by wall time"
+fi
+
+# What each row shows: the events (in G) where perf works, then wall time (s).
+# The summary judges by the first event, or by wall time without perf or on
+# a hybrid CPU.
+if [ $HAVE_PERF = 1 ]; then
+    METRICS=(e1); [ -n "$E2" ] && METRICS+=(e2); METRICS+=(wall)
+else
+    METRICS=(wall)
+fi
+declare -A MLABEL=([e1]="${E1%%:*}" [e2]="${E2%%:*}" [wall]=wall) MUNIT=([e1]=G [e2]=G [wall]=s)
+PRIMARY=wall; [ $HAVE_PERF = 1 ] && [ $HYBRID = 0 ] && PRIMARY=e1
+UNITS=""; for m in "${METRICS[@]}"; do UNITS+="${MUNIT[$m]} "; done
 
 # run_one BIN OPTIONS N START: sets m1 m2 (the events, "-" without perf),
-# wall, cnt and startup (the configuration lines of the startup log).
+# wall, cnt and startup (the configuration lines of the startup log). The
+# runs get NO_COLOR, so a FORCE_COLOR meant for this script doesn't put
+# escape codes in the lines it parses.
 run_one() {
     local bin=$1 cfg=$2 n=$3 start=$4 out vals
     if [ $HAVE_PERF = 1 ]; then
-        out=$(perf stat -x, -e "$EVENTS" "$bin" "$n" --start "$start" -t "$THREADS" $cfg 2>&1) || { echo "$out" >&2; return 1; }
+        out=$(NO_COLOR=1 perf stat -x, -e "$EVENTS" "$bin" "$n" --start "$start" -t "$THREADS" $cfg 2>&1) || { echo "$out" >&2; return 1; }
         # Each event's count, summed over the core types of a hybrid CPU.
         vals=$(echo "$out" | awk -F, -v e1="$E1" -v e2="$E2" '
             function norm(s) { sub(/^cpu_[a-z]+\//, "", s); sub(/\/[a-zA-Z]*$/, "", s); sub(/:[a-zA-Z]*$/, "", s); return s }
@@ -91,7 +120,7 @@ run_one() {
             END { printf "%.0f %s\n", v[norm(e1)], e2 == "" ? "-" : sprintf("%.0f", v[norm(e2)]) }')
         read -r m1 m2 _ <<< "$vals"
     else
-        out=$("$bin" "$n" --start "$start" -t "$THREADS" $cfg 2>&1) || { echo "$out" >&2; return 1; }
+        out=$(NO_COLOR=1 "$bin" "$n" --start "$start" -t "$THREADS" $cfg 2>&1) || { echo "$out" >&2; return 1; }
         m1=-; m2=-
     fi
     m2=${m2:--}
@@ -103,10 +132,11 @@ run_one() {
         | sed 's/^ *//' | paste -sd ';' - | sed 's/;/; /g')
 }
 
-# compare LABEL "A values" "B values": B's median and mean against A's, how
-# many sorted pairs B wins, A's spread, and whether the runs overlap at all.
-compare() {
-    awk -v label="$1" -v A="$2" -v B="$3" '
+# stats "A values" "B values": A's and B's medians, B against A in % (median,
+# mean), the sorted pairs B wins, the pairs, A's spread in %, and where B's
+# runs fall: below (all under A's), above (all over) or overlap.
+stats() {
+    awk -v A="$1" -v B="$2" '
         function sort(arr, n,   i, t, j) { for (i = 2; i <= n; i++) { t = arr[i]; j = i - 1; while (j >= 1 && arr[j] > t) { arr[j+1] = arr[j]; j-- } arr[j+1] = t } }
         function median(arr, n) { return n % 2 ? arr[(n+1)/2] : (arr[n/2] + arr[n/2+1]) / 2 }
         BEGIN {
@@ -115,14 +145,101 @@ compare() {
             sort(a, na); sort(b, nb)
             ma = median(a, na); mb = median(b, nb)
             wins = 0; for (i = 1; i <= na && i <= nb; i++) if (b[i] < a[i]) wins++
-            verdict = b[nb] < a[1] ? "every B run below every A run" : b[1] > a[na] ? "every B run above every A run" : "runs overlap"
-            printf "  %-13s B vs A %+.2f%% median, %+.2f%% mean (B lower in %d/%d sorted pairs; A spread %.1f%%; %s)\n",
-                   label ":", (mb - ma) / ma * 100, (sb / nb - sa / na) / (sa / na) * 100, wins, na, (a[na] - a[1]) / a[1] * 100, verdict
+            where = b[nb] < a[1] ? "below" : b[1] > a[na] ? "above" : "overlap"
+            printf "%.6f %.6f %+.2f %+.2f %d %d %.1f %s\n", ma, mb, (mb - ma) / ma * 100,
+                   (sb / nb - sa / na) / (sa / na) * 100, wins, na, (a[na] - a[1]) / a[1] * 100, where
         }'
+}
+
+# paint WIDTH TEXT [bold]: a signed % right-aligned in WIDTH, green when B is
+# lower (faster), red when higher, plain when it rounds to 0.
+paint() {
+    local t c=""
+    printf -v t "%*s" "$1" "$2"
+    case $2 in
+        [-+]0.0%|[-+]0.00%) ;;
+        -*) c=$C_GOOD ;;
+        +*) c=$C_BAD ;;
+    esac
+    [ -n "$c" ] && [ -n "${3:-}" ] && c=$C_BOLD$c
+    printf "%s%s%s" "$c" "$t" "${c:+$C_RESET}"
+}
+
+# verdict WHERE [short]: where B's runs fall against A's, in words.
+verdict() {
+    case $1,${2:-} in
+        below,short) echo "${C_GOOD}B faster, no overlap${C_RESET}" ;;
+        above,short) echo "${C_BAD}B slower, no overlap${C_RESET}" ;;
+        below,*) echo "${C_GOOD}every B run below every A run${C_RESET}" ;;
+        above,*) echo "${C_BAD}every B run above every A run${C_RESET}" ;;
+        *) echo "${C_WARN}runs overlap${C_RESET}" ;;
+    esac
+}
+
+# rows_header, row REP "A values" "B values": one line per pair, each
+# metric's A, B and B against A.
+rows_header() {
+    local m h1="      " h2
+    h2=$(printf "  %4s" rep)
+    for m in "${METRICS[@]}"; do
+        h1+=$(printf "   %-29s" "${MLABEL[$m]} (${MUNIT[$m]})")
+        h2+=$(printf "   %9s %9s %9s" A B "B vs A")
+    done
+    echo "${C_LABEL}$h1${C_RESET}"
+    echo "${C_DIM}$h2${C_RESET}"
+}
+row() {
+    awk -v r="$1" -v A="$2" -v B="$3" -v U="$UNITS" -v g="$C_GOOD" -v bad="$C_BAD" -v z="$C_RESET" '
+        BEGIN {
+            n = split(A, a, " "); split(B, b, " "); split(U, u, " ")
+            printf "  %4s", r
+            for (i = 1; i <= n; i++) {
+                s = u[i] == "G" ? 1e9 : 1
+                p = a[i] > 0 ? (b[i] - a[i]) / a[i] * 100 : 0
+                c = p <= -0.05 ? g : p >= 0.05 ? bad : ""
+                printf "   %9.3f %9.3f %s%+8.1f%%%s", a[i] / s, b[i] / s, c, p, c == "" ? "" : z
+            }
+            printf "\n"
+        }'
+}
+
+# summary: the footer, one line per N, judged by PRIMARY, and the
+# geometric mean of B/A over every N.
+summary() {
+    local plab=${MLABEL[$PRIMARY]} u=${MUNIT[$PRIMARY]} w i m mw line a_txt b_txt g
+    (( ${#F_N[@]} > 0 )) || return 0
+    w=$(( ${#plab} + 4 )); (( w < 11 )) && w=11
+    echo
+    echo "${C_HEAD}Summary${C_RESET}: B vs A, medians of $REPS pairs, judged by $plab ${C_DIM}(-: B lower = faster; +: B higher = slower)${C_RESET}"
+    line=$(printf "%-8s %*s %*s %9s" N "$w" "A $plab" "$w" "B $plab" "B vs A")
+    for m in "${METRICS[@]}"; do
+        [ "$m" = "$PRIMARY" ] && continue
+        mw=${#MLABEL[$m]}; (( mw < 8 )) && mw=8
+        line+=$(printf "  %*s" "$mw" "${MLABEL[$m]}")
+    done
+    line+=$(printf "  %7s  %s" "B lower" verdict)
+    echo "${C_DIM}$line${C_RESET}"
+    for i in "${!F_N[@]}"; do
+        a_txt=$(awk -v v="${F_A[$i]}" -v u="$u" 'BEGIN { printf "%.3f%s", u == "G" ? v / 1e9 : v, u }')
+        b_txt=$(awk -v v="${F_B[$i]}" -v u="$u" 'BEGIN { printf "%.3f%s", u == "G" ? v / 1e9 : v, u }')
+        printf "%-8s %*s %*s %s" "${F_N[$i]}" "$w" "$a_txt" "$w" "$b_txt" "$(paint 9 "${F_P[$i,$PRIMARY]}%" bold)"
+        for m in "${METRICS[@]}"; do
+            [ "$m" = "$PRIMARY" ] && continue
+            mw=${#MLABEL[$m]}; (( mw < 8 )) && mw=8
+            printf "  %s" "$(paint "$mw" "${F_P[$i,$m]}%")"
+        done
+        printf "  %7s  %s\n" "${F_WINS[$i]}" "$(verdict "${F_WHERE[$i]}" short)"
+    done
+    if (( ${#F_N[@]} > 1 )); then
+        g=$(for i in "${!F_N[@]}"; do echo "${F_P[$i,$PRIMARY]}"; done |
+            awk '{ s += log(1 + $1 / 100); n++ } END { printf "%+.2f", (exp(s / n) - 1) * 100 }')
+        printf "%-8s %*s %*s %s  %s\n" "every N" "$w" "" "$w" "" "$(paint 9 "$g%" bold)" "${C_DIM}geometric mean of B/A${C_RESET}"
+    fi
 }
 
 for N_IN in $NS; do to_dec "$N_IN" >/dev/null || exit 1; done # a typo stops here, not after the warm-up
 warm_up "$BIN_A" "$THREADS" "$WARMUP"
+F_N=(); F_A=(); F_B=(); F_WINS=(); F_WHERE=(); declare -A F_P=()
 for N_IN in $NS; do
     N=$(to_dec "$N_IN")
     # N goes past 2^63 (bash's own arithmetic), so the start is decimal-string arithmetic.
@@ -131,24 +248,40 @@ for N_IN in $NS; do
     fi
     START=$(dec_sub "$diff" "$(dec_mod "$diff" 240)")
     echo
-    if [ $HAVE_PERF = 1 ]; then printf "%-6s %-3s %-3s %16s %16s %8s  %s\n" N bin rep "$E1" "${E2:--}" wall count
-    else printf "%-6s %-3s %-3s %8s  %s\n" N bin rep wall count; fi
-    a1=(); a2=(); aw=(); b1=(); b2=(); bw=(); ca=""; cb=""
+    echo "${C_HEAD}N = $N_IN${C_RESET}  ${C_DIM}--start $START${C_RESET}"
+    declare -A AV=() BV=()
+    ref=""
     for ((r = 1; r <= REPS; r++)); do
+        ra=""; rb=""
         for side in A B; do
-            if [ $side = A ]; then run_one "$BIN_A" "$A_CFG" "$N" "$START" || exit 1
-            else run_one "$BIN_B" "$B_CFG" "$N" "$START" || exit 1; fi
-            [ $r -eq 1 ] && echo "  $side config: $startup"
-            if [ $HAVE_PERF = 1 ]; then printf "%-6s %-3s %-3s %16s %16s %8s  %s\n" "$N_IN" "$side" "$r" "$m1" "$m2" "$wall" "$cnt"
-            else printf "%-6s %-3s %-3s %8s  %s\n" "$N_IN" "$side" "$r" "$wall" "$cnt"; fi
-            if [ $side = A ]; then a1+=("$m1"); a2+=("$m2"); aw+=("$wall"); ca=$cnt
-            else b1+=("$m1"); b2+=("$m2"); bw+=("$wall"); cb=$cnt; fi
+            if [ $side = A ]; then run_one "$BIN_A" "$A_CFG" "$N" "$START" || exit 1; cfg_a=$startup
+            else run_one "$BIN_B" "$B_CFG" "$N" "$START" || exit 1; cfg_b=$startup; fi
+            [ -n "$ref" ] || ref=$cnt
+            if [ "$cnt" != "$ref" ]; then
+                echo "  COUNT MISMATCH at $N_IN: $side run $r counted $cnt, the first run $ref" >&2; exit 1
+            fi
+            declare -A val=([e1]=$m1 [e2]=$m2 [wall]=$wall)
+            for m in "${METRICS[@]}"; do
+                if [ $side = A ]; then AV[$m]+="${val[$m]} "; ra+="${val[$m]} "
+                else BV[$m]+="${val[$m]} "; rb+="${val[$m]} "; fi
+            done
         done
+        if [ $r -eq 1 ]; then
+            if [ "$cfg_a" = "$cfg_b" ]; then echo "  ${C_LABEL}A, B:${C_RESET} $cfg_a"
+            else echo "  ${C_LABEL}A:${C_RESET} $cfg_a"; echo "  ${C_LABEL}B:${C_RESET} $cfg_b"; fi
+            rows_header
+        fi
+        row "$r" "$ra" "$rb"
     done
-    if [ "$ca" != "$cb" ]; then echo "  COUNT MISMATCH at $N_IN: A $ca vs B $cb" >&2; exit 1; fi
-    if [ $HAVE_PERF = 1 ]; then
-        compare "$E1" "${a1[*]}" "${b1[*]}"
-        [ -n "$E2" ] && compare "$E2" "${a2[*]}" "${b2[*]}"
-    fi
-    compare "wall" "${aw[*]}" "${bw[*]}"
+    echo "  ${C_DIM}count $ref in all $((2 * REPS)) runs${C_RESET}"
+    i=${#F_N[@]}
+    for m in "${METRICS[@]}"; do
+        read -r ma mb pmed pmean wins n spread where <<< "$(stats "${AV[$m]}" "${BV[$m]}")"
+        printf "  %-13s B vs A %s median, %s mean (B lower in %d/%d sorted pairs; A spread %s%%; %s)\n" \
+            "${MLABEL[$m]}:" "$(paint 0 "$pmed%" bold)" "$(paint 0 "$pmean%")" "$wins" "$n" "$spread" "$(verdict "$where")"
+        F_P[$i,$m]=$pmed
+        if [ "$m" = "$PRIMARY" ]; then F_A+=("$ma"); F_B+=("$mb"); F_WINS+=("$wins/$n"); F_WHERE+=("$where"); fi
+    done
+    F_N+=("$N_IN")
 done
+summary
