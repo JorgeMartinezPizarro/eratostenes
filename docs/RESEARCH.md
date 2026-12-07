@@ -1875,8 +1875,10 @@ the whole L2 (startup lines checked at 5e10 and 1e11 on the three laptops; `make
 each, the new case pins 1e11's 27,293 primes to the whole L2). Between 5e10 and 1e11 is not
 measured. In October the half won at 1e11 on the i5-3470 and Emerald Rapids (-4.8%, -3.3%),
 before the small tier went by whole turns. The i5-3470 has turned over since: under Windows 7,
-the half (`-s 3932160`) is slower than the new auto at 1e11 (the user's run; times not
-recorded). Emerald Rapids is not re-measured.
+the half (`-s 3932160`) is slower than the new auto at 1e11, and the count round of 2026-12-07
+(4 threads, one per core, REPS=3, BENCHMARK.md) has 1e11 at 4.333 -> 4.181 s (-3.5%; primesieve
+-0.4%), 0.89x -> 0.86x; 1e10 and 1e13 within 2%, 1e12 eratostenes -0.4% (its 0.76x -> 0.73x is
+primesieve: two of three runs ~5% slower). Emerald Rapids is not re-measured.
 
 ### Windows native against WSL2 and Linux: the 255HX, the i5-11400F and the i5-3470 (measured, open, 2026-12-06)
 
@@ -2484,6 +2486,42 @@ JCC-erratum core a jump crossing or ending on a 32-byte boundary misses the uop 
 1e13, -2.2% at 1e14 (3/3, overlapping); the layout move cost ~2%, the rest was the host. **Not
 adopted** (user): it needs a CPU-model rule; for a long Skylake-family run, `make variant
 DEFS=-Wa,-mbranches-within-32B-boundaries`. On this core any change can move a hot kernel ~2-3%.
+
+### Alder Lake P-cores: the SMT siblings share the uop cache, and 2d1b47f's new layout cost ~5% there (measured, no change, 2026-12-07)
+
+The i5-1235U's REPS=3 round on 8acabb3 gave tails +2.0% (1e13) and +4.1% (1e14) against its
+table (12b37c2), primesieve flat, counts within 1.6%. A bisect on the laptop (last 1e11 below
+1e14, 12 threads, 6 rotating rounds) put the whole step on 2d1b47f (Windows port, `.db` removed):
++3.5%, HEAD +3.7%, every other commit within 0.5%. On Linux that commit changes no logic: the
+plan is the same and instructions +0.1%. The hot kernels are the same code at new
+addresses; LTO's partitions changed when the `.db` code left (`process_med64<k>` now starts 48
+bytes into a 64-byte line instead of 16, `run_med64` 0 instead of 16).
+
+Not the cause (P-cores, 4 threads, against 2d1b47f^ or the 12b37c2 binary):
+
+- **Shared libraries:** relinking sqlite and zstd in gives +4.8%.
+- **Function and loop alignment:** with `-falign-functions=64 -falign-loops=64` the gap stays 6.4%.
+- **Shifting the whole code:** moving `.text` by 64-2560 bytes gives +3.8..+6.5%.
+- **Physical pages:** fresh copies of the binary land in the same band.
+- **Data placement:** shifting `.rodata` puts PACK210 back at its old page offset (928) and still gives +4..+6%.
+
+The cause is the sibling: on the two P-cores with both threads each (CPUs 0-3, `-t 4`) HEAD is
++5.4% (4/4 runs apart). With one thread per P-core (CPUs 0 and 2, `-t 2`) it is -0.8%, and on the
+E-cores (no SMT) -0.1%. Both siblings feed from one uop cache (DSB).
+
+| counter (P-cores, `-t 4`) | 12b37c2 | HEAD | change |
+|---|---:|---:|---:|
+| DSB-miss samples, total | 3,600 | 5,089 | +41% |
+| in the small tier's `cross_turns_class<k>` | 733 | 1,625 | more than double |
+| in the medium tier's `cross_off_medium<k>` | 532 | 1,005 | almost double |
+| uops from legacy decode (MITE), 2d1b47f^ vs 2d1b47f | | | +29% |
+
+No 64-set L1i set holds more than 6 hot lines in either build. `perf record` on cycles shrinks the
+gap to ~0.8%: the interrupts desynchronize the siblings. The effect is measured by wall clock, and
+it swings by session: 2d1b47f^ against 2d1b47f measured +4..+5% in three sessions and ~0 in two.
+
+The Mac 2015 (Haswell) and the i5-13500 (Raptor Lake) rounds after 2d1b47f matched their tables.
+No change: no edit caused it, and the next one can move it back, as on Cascade Lake above.
 
 ## Open threads
 
