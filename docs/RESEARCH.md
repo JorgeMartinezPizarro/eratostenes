@@ -143,8 +143,10 @@ What is in the code today, by the day it went in:
 
 - **2026-12-10**: `count`'s [D and A+C](#count-pin-by-gourdons-algorithm): the count walk by block
   counters, the leaves' quotients by double division, D's setup cut at N^(1/4) and built in
-  parallel, whole wheel turns in the crossing, A+C's pi(v) from a table per segment. At 1e18 on the
-  dev PC: 6.67 s -> 5.43 s (primecount 9.1: 4.17 s); D -19%, A+C -30%.
+  parallel, whole wheel turns in the crossing, A+C's pi(v) from a table per segment. Total
+  [-13..-22% on four machines](#count-the-days-changes-together-on-four-machines-measured-2026-12-10);
+  1e18 on the dev PC 6.79 s -> 5.77 s in that round (primecount 9.1: 4.17 s native).
+
 ## Contents
 
 - [Small and med64 tiers](#small-and-med64-tiers)
@@ -2611,6 +2613,27 @@ counter loop's trip count, the side chosen, the popcount loop's exit). On the i5
 popcount loop is scalar, one word per iteration) the walk holds 65% of D's misses. A fixed-width
 masked popcount would remove them with AVX-512 only, and none of the user's larger machines has it.
 
+### D: the count walk without branches, and the block re-swept for the scalar popcount (tried, reverted, 2026-12-10)
+
+Two thirds of D's branch misses at 1e17 were in the count walk (popcount loop 40%, the rest of
+`phi_at` 16%, ~9% more sampled on `wheel_k` next to them). The walk without them: the side of the
+block chosen by `cmov`, the side's words counted at a fixed width (AVX-512: 4 masked loads for a
+64-word block; scalar: every word of the half block, masked), the last word masked instead of tested.
+Against the walk with its branches (12 threads, medians of 3; `NO_VPOPCNT` builds the scalar popcount,
+the AVX2 machines' path, on the dev PC):
+
+| build | 1e17 D | 1e18 D | instructions |
+|---|---:|---:|---:|
+| AVX-512, 64-word blocks | +4.6% | +1.5% | +7..+8% |
+| AVX-512, 32 | +2.5% | +3.8% | +5% |
+| AVX-512, 128 | +11.0% | +10.6% | +13..+15% |
+| scalar, 16 | +12.0% | -0.6% | +11..+12% |
+| scalar, 32 | +24.9% | +13.1% | +20..+23% |
+
+The fixed width counts more words than the branches skip. With the branches, scalar blocks of 16 and 32
+words against 64: +5.3 / +5.6% at 1e17, +0.4 / -3.2% at 1e18. Nothing kept; 64 words stay for both
+popcounts.
+
 ### A + C: pi(v) from a table per segment (kept, `AC_PI_SEG`, 2026-12-10)
 
 A+C is 8.25e9 reads of pi(N / (p q)) at 1e18, as many as primecount's (A does not depend on y), at
@@ -2640,6 +2663,27 @@ With these formulas the sieve's limit is N / y; reaching sqrt(N) takes y = sqrt(
 
 The shorter sieve costs less than the special leaves gain: they grow with y, and so does the mu/lpf
 table (4 bytes per n <= y, 4 GB at y = 1e9). The default alpha stays near the minimum.
+
+### count: the day's changes together, on four machines (measured, 2026-12-10)
+
+5990816 against the five kept changes above (33c34bf), interleaved, medians (dev PC REPS 3, the laptops
+REPS 4 under `conventiladores` on the Macs); pi(N) checked against primecount up to 1e19 and at 2e19
+(past 2^64: the 128-bit path, A+C's v past 2^32).
+
+| machine | N | total | D | A+C |
+|---|---|---:|---:|---:|
+| i5-11400F (WSL) | 1e18 | -15.0% (6.79 -> 5.77 s) | -16.3% | -19.4% |
+| i5-11400F (WSL) | 1e19 | -12.8% (26.1 -> 22.8 s) | -12.6% | -20.0% |
+| i5-1235U | 1e17 | -22.5% | -20.8% | -33.9% |
+| i5-1235U | 1e18 | -18.5% | -14.5% | -30.3% |
+| i7-4770HQ (Mac 2015) | 1e16 | -17.7% | -17.1% | -23.8% |
+| i7-4770HQ (Mac 2015) | 1e17 | -17.5% | -16.1% | -24.1% |
+| i7-620M (Mac 2010) | 1e16 | -20.8% | -10.8% | -38.3% |
+| i7-620M (Mac 2010) | 1e17 | -21.5% | -10.4% | -38.2% |
+
+The dev PC's 1e17 runs in that round were disturbed (HEAD 2.75 s against its usual 1.86 s); its
+cycles went -12.5 / -13.9 / -14.2% at 1e17 / 1e18 / 1e19. The Mac 2010 gains the most in A+C
+and the least in D.
 
 ## Open threads
 
