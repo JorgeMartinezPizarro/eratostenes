@@ -40,6 +40,9 @@ sudo apt-get install primecount-bin primesieve                  # Debian/Ubuntu/
 pacman -S --needed diffutils mingw-w64-ucrt-x86_64-primecount   # MSYS2 (brings primesieve too)
 ```
 
+Those packages may be old (Debian 12's primecount is 7.6): `make benchmark-count` needs the latest
+primecount, built from source as [docs/GUIDES.md](docs/GUIDES.md#install-primecount) shows.
+
 ```sh
 make                  # release build: -O3 -march=native -flto
 make portable         # no -march=native, for a binary you'll copy to another machine

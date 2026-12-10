@@ -140,6 +140,11 @@ What is in the code today, by the day it went in:
   1e11 on one thread of the dev PC (1.17x -> ~1.0x primesieve 13.0); all-thread runs unchanged.
   The few-primes halving now stops at 20,000 base primes (N ~ 5e10): 1e11 takes the whole L2, -1..-2%
   on the laptops.
+
+- **2026-12-10**: `count`'s [D and A+C](#count-pin-by-gourdons-algorithm): the count walk by block
+  counters, the leaves' quotients by double division, D's setup cut at N^(1/4) and built in
+  parallel, whole wheel turns in the crossing, A+C's pi(v) from a table per segment. At 1e18 on the
+  dev PC: 6.67 s -> 5.43 s (primecount 9.1: 4.17 s); D -19%, A+C -30%.
 ## Contents
 
 - [Small and med64 tiers](#small-and-med64-tiers)
@@ -152,6 +157,7 @@ What is in the code today, by the day it went in:
 - [Pre-sieve](#pre-sieve)
 - [Output: gap encoding and the .db format](#output-gap-encoding-and-the-db-format)
 - [Compiler, build and PGO](#compiler-build-and-pgo)
+- [count: pi(N) by Gourdon's algorithm](#count-pin-by-gourdons-algorithm)
 - [Open threads](#open-threads)
 
 ## Small and med64 tiers
@@ -2522,6 +2528,118 @@ it swings by session: 2d1b47f^ against 2d1b47f measured +4..+5% in three session
 
 The Mac 2015 (Haswell) and the i5-13500 (Raptor Lake) rounds after 2d1b47f matched their tables.
 No change: no edit caused it, and the next one can move it back, as on Cascade Lake above.
+
+## count: pi(N) by Gourdon's algorithm
+
+`src/count/count.cpp`, Gourdon's split as primecount implements it with z = y: pi(N) = A - B + C + D +
+Phi0 + Sigma, y = alpha N^(1/3). Compared with primecount 9.1 at the same alpha (`primecount N --D -a
+ALPHA`, `--AC`; same y, k and x*, the C/D split of the leaves differs by ~0.25% of D). Dev PC in WSL,
+interleaved A/B, medians of 3-5 rounds; the times are each term's own wall clock from `count`'s report.
+
+### Where the time went at the start (measured, 2026-12-10)
+
+HEAD 5990816, 1e18, 12 threads: total 6.67 s (primecount 4.17 s), D 3.74 s, A+C 2.45 s, B 0.31 s,
+Phi0 0.02 s. At primecount's own alpha (67.1) its D took 2.14-2.52 s and its A+C 1.67 s; at our alpha
+(53.9) its A+C took 1.64 s. B, Phi0 and Sigma were already faster than primecount's.
+
+### D: the count walk by block counters, then the shorter side of the block (kept, 2026-12-10)
+
+`phi_at` sums the block counters up to the target's block and never the rest of the current one,
+then counts inside the block from whichever end is nearer: from the last word counted, or the
+block's counter minus the words past the target. D -5.2..-5.3% at 1e17-1e18. Tried in the same round:
+a scalar popcount for spans of at most 8 or 16 words (+0.5..+1.9%), 32-word blocks (-4.0..-4.4%
+against HEAD, behind the walk alone), both (+1.3..+3.0%).
+
+### D: the leaves' quotients by a double division (kept, `LMO_FPDIV`, 2026-12-10)
+
+A batch of up to 64 quotients N / p / n: the double quotient truncated, then corrected by the sign of
+the remainder (exact for x < 2^63 and a quotient below 2^52; the levels start at p >= 17, so N / p <
+2^60). Unlike the sieve's activation, where a scalar double division lost 32% on a latency-bound
+chain ([entry](#activation-at-the-top-of-n-the-integer-division-is-not-the-cost-tried-reverted-2026-10-04)),
+these quotients are independent. D against `divq`: dev PC -4.3..-5.1% (-6.6..-7.6% with the walk, up to
+1e19), i5-1235U -0.9%, Mac 2015 -5.6%, Mac 2010 -4.5%.
+
+### D: mod-210 crossing (tried, reverted, 2026-12-10)
+
+14% fewer hits, but instructions +1.6% and D +2.9..+4.1%: a table-driven step per hit costs more
+than the mod-30 per-prime offset and bit tables. Together with the double division it still lost
+1.6-2.6% to the double division alone.
+
+### D: its serial setup, levels past N^(1/4) and the candidate tiers (kept, 2026-12-10)
+
+Timers inside D at 1e18 (12 threads): 0.29 s building a level for every prime up to pi(y) - 2, 3.2
+million of them, before trimming the empty ones, and 0.35 s building the candidate tiers in one thread
+with `push_back`: 16-18% of D's wall. A leaf's n has lpf(n) > p and n <= N / p^3, so p < n gives p^4 <
+N: 3,395 levels at 1e18. The loop now stops there, and the tiers are built in parallel by pieces of
+[2, y], one pass counting each piece's candidates per tier and one writing them at the pieces'
+offsets. D -14.2 / -12.8 / -12.5%, total -8.4 / -7.1 / -6.3% at 1e17 / 1e18 / 1e19. The workers of
+the sieve itself finished within 1% of each other: the chunks were already balanced.
+
+### D: whole wheel turns in the direct crossing (kept, `LMO_UNROLL`, 2026-12-10)
+
+The eight offsets of a turn held in registers, the partial first and last turns from the table: D
+-1.5..-2.0%, instructions -2..-3.6%. The crossing is not bound by its instructions.
+
+### D: segment, direct-crossing cutoff and counter block re-swept with the walk (measured, defaults kept, 2026-12-10)
+
+| knob (default) | values: D against the default, 1e17 / 1e18 |
+|---|---|
+| `--seg` (32 KiB) | 8: +10.3 / +5.3%; 16: +1.1 / +1.6%; 64: -0.5 / -0.9%; 128: -1.3 / -1.5% |
+| `LMO_DIRECT_Q` (512) | 256: +0.5 / +1.4%; 1024: -0.4 / +0.1%; 2048: +0.7 / +1.4%; 4096: +3.1 / +3.0% |
+| `LMO_BLOCK_WORDS` (64) | 16: +1.5 / +1.6%; 32: +0.7 / +0.8%; 128: -1.7 / -0.8% |
+
+The direct crossing's counter decrements chain through memory when several hits share a block, yet
+the block-run loop that avoids that is no faster from 256 to 2048.
+
+### D against primecount 9.1, thread for thread: the walk's branch misses (measured, open, 2026-12-10)
+
+1e17, alpha 39.6, D alone (ours: the run's counters times phi_lmo's share of each event's samples):
+
+| | count, 1 thread | primecount, 1 thread |
+|---|---:|---:|
+| D wall | 5.64 s (before the setup change) | 4.42 s |
+| cycles | 22.97 G | 19.10 G |
+| instructions | 63.1 G | 59.4 G |
+| branch misses | 0.25 G | 0.11 G |
+| L1d load misses | 0.13 G | 1.04 G |
+
+Scaling from 1 to 6 threads was 4.05x for us against 4.70x for primecount before the setup change.
+primecount's D: `D_thread` (leaves and counting) 61%, `cross_off_count` 29%, `D_hyperbola` 8%. Ours
+at 1e18, 12 threads: counting 43.5% (popcount 21.5, `phi_at` 17.8, `wheel_k` 4.2), crossing 31.8%,
+the leaf batches and their division 19.5%; 0.8 branch misses per leaf, 70% of them in the walk (the
+counter loop's trip count, the side chosen, the popcount loop's exit). On the i5-1235U (AVX2: the
+popcount loop is scalar, one word per iteration) the walk holds 65% of D's misses. A fixed-width
+masked popcount would remove them with AVX-512 only, and none of the user's larger machines has it.
+
+### A + C: pi(v) from a table per segment (kept, `AC_PI_SEG`, 2026-12-10)
+
+A+C is 8.25e9 reads of pi(N / (p q)) at 1e18, as many as primecount's (A does not depend on y), at
+7.8 cycles per read against its 5.1 (1 thread: 14.66 s against 9.55 s). Each read was 22 uops, four
+on port 1: the reciprocal's 128-bit multiply, a second one for v / 30, an `imul` for v mod 30 and the
+`popcnt`; the index's data pointer was reloaded every read. Since A+C runs segment by segment (122,880
+numbers), each segment now builds, per turn of the wheel, the primes from its start to the turn with
+the turn's byte in the low 8 bits (16 KiB), and pi(v) is that entry plus a 256 x 30 table read: no
+popcount, v / 30 on 32 bits. A+C -25.5 / -29.7%, total -9.5 / -12.5% at 1e17 / 1e18; A+C 1.86 s
+against primecount's 1.64 s at the same alpha.
+
+### The cut toward sqrt(N): sieving up to N^(1/2) instead of ~N^(2/3) (measured, 2026-12-10)
+
+With these formulas the sieve's limit is N / y; reaching sqrt(N) takes y = sqrt(N), alpha = N^(1/6).
+12 threads:
+
+| N | alpha | N / y | D | A+C | total |
+|---|---:|---:|---:|---:|---:|
+| 1e16 | 27.5 (default) | 1.69e9 | 0.225 s | 0.153 s | 0.435 s |
+| 1e16 | 110 | 4.22e8 | 0.276 s | 0.196 s | 0.565 s |
+| 1e16 | 464 (sqrt N) | 1.00e8 | 1.957 s | 0.363 s | 2.636 s |
+| 1e17 | 39.6 (default) | 5.44e9 | 0.812 s | 0.565 s | 1.542 s |
+| 1e17 | 160 | 1.35e9 | 1.024 s | 0.663 s | 1.971 s |
+| 1e17 | 681 (sqrt N) | 3.16e8 | 5.188 s | 1.631 s | 7.848 s |
+| 1e18 | 53.9 (default) | 1.86e10 | 3.287 s | 2.397 s | 6.281 s |
+| 1e18 | 440 | 2.27e9 | 6.199 s | 3.866 s | 11.564 s |
+
+The shorter sieve costs less than the special leaves gain: they grow with y, and so does the mu/lpf
+table (4 bytes per n <= y, 4 GB at y = 1e9). The default alpha stays near the minimum.
 
 ## Open threads
 
