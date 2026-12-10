@@ -103,7 +103,7 @@
 // the count index past that.
 
 #include <algorithm>
-#if defined(__AVX512F__)
+#if defined(__AVX2__)
 #include <immintrin.h>
 #endif
 #include <atomic>
@@ -174,8 +174,8 @@ inline uint64_t div64(u128 x, uint64_t d) {
 // floor(x / d) by a double division, for x < 2^63 and a quotient below 2^52:
 // both roundings are relative, so the double quotient is within (x / d)
 // 2^-52 < 1 of the exact one, its truncation off by at most one, and the
-// remainder sets that right. Independent ones overlap (and vectorize with
-// AVX-512DQ), where divq runs one at a time on the core's divider.
+// remainder sets that right. Independent ones overlap, where divq runs one at
+// a time on the core's divider (leaf_bits does the same by vectors).
 #ifndef LMO_FPDIV_SET
 #define LMO_FPDIV_SET 1
 #endif
@@ -736,12 +736,6 @@ constexpr uint64_t LMO_PATTERN_WORDS = 7 * 11 * 13; // 1001 turns of 30 in bytes
 #ifndef LMO_BLOCK_WORDS_SET
 #define LMO_BLOCK_WORDS_SET 64
 #endif
-// The count walk: every leaf through the same steps, the same word as the
-// last leaf's and the last word's tail included (1), or tests that skip them (0).
-#ifndef LMO_WALK_SET
-#define LMO_WALK_SET 1
-#endif
-constexpr bool LMO_WALK = LMO_WALK_SET;
 #ifndef LMO_DIRECT_Q_SET
 #define LMO_DIRECT_Q_SET 512
 #endif
@@ -773,35 +767,13 @@ inline uint64_t popcount_words(const uint64_t* w, uint64_t a, uint64_t b) {
     return s;
 #endif
 }
-// The same for the walk's forward steps, nearly all of them 0 to 7 words: the
-// last up to 8 (vector) or 4 (scalar) words masked instead of looped over, so
-// that only longer steps take a branch. Reads up to 3 words past b.
-#ifndef LMO_STEP1_SET
-#define LMO_STEP1_SET 1
-#endif
+// The same for the walk's forward steps: 68% of them are 0 or 1 word (1e17-1e18),
+// so the first word is counted masked, without a branch, and only longer steps
+// take one. Reads word a even when a = b.
 inline uint64_t popcount_step(const uint64_t* w, uint64_t a, uint64_t b) {
-#if LMO_STEP1_SET
-    // 68% of the steps are 0 or 1 word: that one masked, the rest only past it.
     uint64_t s = static_cast<uint64_t>(__builtin_popcountll(w[a] & (uint64_t{0} - (a < b))));
     if (a + 1 < b) s += popcount_words(w, a + 1, b);
     return s;
-#elif defined(__AVX512VPOPCNTDQ__) && defined(__AVX512F__) && !defined(NO_VPOPCNT)
-    __m512i acc = _mm512_setzero_si512();
-    for (; a + 8 < b; a += 8) acc = _mm512_add_epi64(acc, _mm512_popcnt_epi64(_mm512_loadu_si512(w + a)));
-    acc = _mm512_add_epi64(acc, _mm512_popcnt_epi64(_mm512_maskz_loadu_epi64(
-                                    static_cast<__mmask8>((1u << (b - a)) - 1), w + a)));
-    return static_cast<uint64_t>(_mm512_reduce_add_epi64(acc));
-#else
-    uint64_t s = 0;
-    for (; a + 4 < b; a += 4)
-        s += static_cast<uint64_t>(__builtin_popcountll(w[a]) + __builtin_popcountll(w[a + 1]) +
-                                   __builtin_popcountll(w[a + 2]) + __builtin_popcountll(w[a + 3]));
-    const uint64_t n = b - a; // 0 to 4
-    return s + static_cast<uint64_t>(__builtin_popcountll(w[a] & (uint64_t{0} - (n > 0))) +
-                                     __builtin_popcountll(w[a + 1] & (uint64_t{0} - (n > 1))) +
-                                     __builtin_popcountll(w[a + 2] & (uint64_t{0} - (n > 2))) +
-                                     __builtin_popcountll(w[a + 3] & (uint64_t{0} - (n > 3))));
-#endif
 }
 
 // Gourdon's D: the hyperbola for the leaves below y (1) or none (0).
@@ -818,6 +790,102 @@ constexpr uint64_t LMO_TIER_STEP = LMO_TIER_STEP_SET;
 
 // Hard leaves are taken in batches of up to this many per level and segment.
 constexpr unsigned LEAF_BATCH = 64;
+
+// A batch's leaves as their bits in the segment, e[i] = wheel_k(floor(x / d[i]))
+// - k0, before the walk instead of inside it. By vectors, 8 (AVX-512DQ) or 4
+// (AVX2) at a time: the double quotient set right by its remainder as div_fp
+// does, then floor(v / 30) the same way, and v % 30's wheel index from 4-bit
+// fields of two words. For x < 2^63, d < 2^31 and quotients below 2^52; the
+// lanes past n read d[n..] up to LEAF_LANES (the caller sets them to 1) and go
+// unused. Not with AVX-VNNI, the mark of Intel's hybrids: their E-cores split
+// the 256-bit operations, and there the vectors lose to the scalar loop.
+#ifndef LMO_VLEAF_SET
+#define LMO_VLEAF_SET 1
+#endif
+#if LMO_VLEAF_SET && defined(__AVX512F__) && defined(__AVX512DQ__)
+#define LMO_VLEAF_ON 1
+constexpr unsigned LEAF_LANES = 8;
+#elif LMO_VLEAF_SET && defined(__AVX2__) && !defined(__AVXVNNI__)
+#define LMO_VLEAF_ON 1
+constexpr unsigned LEAF_LANES = 4;
+#else
+constexpr unsigned LEAF_LANES = 1;
+#endif
+static_assert(WHEEL_MOD == 30 && WHEEL_SIZE == 8, "leaf_bits computes the mod-30 wheel");
+constexpr uint64_t k30_fields(unsigned from) { // K30.v[from + j] in bits 4j..4j+3
+    uint64_t s = 0;
+    for (unsigned r = from; r < from + 16 && r < WHEEL_MOD; ++r) s |= uint64_t{K30.v[r]} << (4 * (r - from));
+    return s;
+}
+inline void leaf_bits(uint64_t x, const uint32_t* d, unsigned n, uint64_t k0, uint64_t* e) {
+#if !defined(LMO_VLEAF_ON)
+    for (unsigned i = 0; i < n; ++i) {
+        const uint64_t v = div_fp(x, d[i]);
+        e[i] = v / WHEEL_MOD * WHEEL_SIZE + K30.v[v % WHEEL_MOD] - k0;
+    }
+#elif defined(__AVX512F__) && defined(__AVX512DQ__)
+    const __m512d xd = _mm512_set1_pd(static_cast<double>(static_cast<int64_t>(x))), inv30 = _mm512_set1_pd(1.0 / 30);
+    const __m512i xi = _mm512_set1_epi64(static_cast<int64_t>(x)), one = _mm512_set1_epi64(1),
+                  c30 = _mm512_set1_epi64(30), c15 = _mm512_set1_epi64(15), c64 = _mm512_set1_epi64(64),
+                  lo = _mm512_set1_epi64(static_cast<int64_t>(k30_fields(0))),
+                  hi = _mm512_set1_epi64(static_cast<int64_t>(k30_fields(16))),
+                  base = _mm512_set1_epi64(static_cast<int64_t>(k0)), zero = _mm512_setzero_si512();
+    for (unsigned i = 0; i < n; i += 8) {
+        const __m256i d32 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(d + i));
+        const __m512i di = _mm512_cvtepu32_epi64(d32);
+        __m512i q = _mm512_cvttpd_epu64(_mm512_div_pd(xd, _mm512_cvtepi32_pd(d32)));
+        const __m512i r = _mm512_sub_epi64(xi, _mm512_mullo_epi64(q, di));
+        q = _mm512_mask_sub_epi64(q, _mm512_cmplt_epi64_mask(r, zero), q, one);
+        q = _mm512_mask_add_epi64(q, _mm512_cmpge_epi64_mask(r, di), q, one);
+        __m512i t = _mm512_cvttpd_epu64(_mm512_mul_pd(_mm512_cvtepu64_pd(q), inv30));
+        __m512i rr = _mm512_sub_epi64(q, _mm512_sub_epi64(_mm512_slli_epi64(t, 5), _mm512_slli_epi64(t, 1)));
+        const __mmask8 over = _mm512_cmpge_epi64_mask(rr, c30), under = _mm512_cmplt_epi64_mask(rr, zero);
+        t = _mm512_mask_sub_epi64(_mm512_mask_add_epi64(t, over, t, one), under, t, one);
+        rr = _mm512_mask_add_epi64(_mm512_mask_sub_epi64(rr, over, rr, c30), under, rr, c30);
+        const __m512i sh = _mm512_slli_epi64(rr, 2);
+        const __m512i kv = _mm512_and_si512(
+            _mm512_or_si512(_mm512_srlv_epi64(lo, sh), _mm512_srlv_epi64(hi, _mm512_sub_epi64(sh, c64))), c15);
+        _mm512_storeu_si512(e + i, _mm512_sub_epi64(_mm512_add_epi64(_mm512_slli_epi64(t, 3), kv), base));
+    }
+#else
+    constexpr double MAGIC = 4503599627370496.0; // 2^52: an integer below it in a double's low bits
+    const __m256d xd = _mm256_set1_pd(static_cast<double>(static_cast<int64_t>(x))), inv30 = _mm256_set1_pd(1.0 / 30),
+                  mg = _mm256_set1_pd(MAGIC);
+    const __m256i mgi = _mm256_castpd_si256(mg), xi = _mm256_set1_epi64x(static_cast<int64_t>(x)),
+                  one = _mm256_set1_epi64x(1), c29 = _mm256_set1_epi64x(29), c30 = _mm256_set1_epi64x(30),
+                  c15 = _mm256_set1_epi64x(15), c64 = _mm256_set1_epi64x(64),
+                  lo = _mm256_set1_epi64x(static_cast<int64_t>(k30_fields(0))),
+                  hi = _mm256_set1_epi64x(static_cast<int64_t>(k30_fields(16))),
+                  base = _mm256_set1_epi64x(static_cast<int64_t>(k0)), zero = _mm256_setzero_si256();
+    // A double in [0, 2^52) truncated, to an integer: its bits plus 2^52's, minus 2^52's.
+    auto to_int = [&](__m256d v) {
+        return _mm256_sub_epi64(
+            _mm256_castpd_si256(_mm256_add_pd(_mm256_round_pd(v, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC), mg)), mgi);
+    };
+    for (unsigned i = 0; i < n; i += 4) {
+        const __m128i d32 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(d + i));
+        const __m256i di = _mm256_cvtepu32_epi64(d32);
+        __m256i q = to_int(_mm256_div_pd(xd, _mm256_cvtepi32_pd(d32)));
+        // r = x - q d, q d in two products of 32 bits (q d <= x < 2^63)
+        const __m256i qd = _mm256_add_epi64(_mm256_mul_epu32(q, di),
+                                            _mm256_slli_epi64(_mm256_mul_epu32(_mm256_srli_epi64(q, 32), di), 32));
+        const __m256i r = _mm256_sub_epi64(xi, qd);
+        q = _mm256_add_epi64(q, _mm256_cmpgt_epi64(zero, r));                         // r < 0: q - 1
+        q = _mm256_sub_epi64(q, _mm256_cmpgt_epi64(r, _mm256_sub_epi64(di, one))); // r >= d: q + 1
+        const __m256d vd = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(q, mgi)), mg); // v, exactly
+        __m256i t = to_int(_mm256_mul_pd(vd, inv30));
+        __m256i rr = _mm256_sub_epi64(q, _mm256_sub_epi64(_mm256_slli_epi64(t, 5), _mm256_slli_epi64(t, 1)));
+        const __m256i over = _mm256_cmpgt_epi64(rr, c29), under = _mm256_cmpgt_epi64(zero, rr);
+        t = _mm256_add_epi64(_mm256_sub_epi64(t, over), under);
+        rr = _mm256_add_epi64(_mm256_sub_epi64(rr, _mm256_and_si256(over, c30)), _mm256_and_si256(under, c30));
+        const __m256i sh = _mm256_slli_epi64(rr, 2);
+        const __m256i kv = _mm256_and_si256(
+            _mm256_or_si256(_mm256_srlv_epi64(lo, sh), _mm256_srlv_epi64(hi, _mm256_sub_epi64(sh, c64))), c15);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(e + i),
+                            _mm256_sub_epi64(_mm256_add_epi64(_mm256_slli_epi64(t, 3), kv), base));
+    }
+#endif
+}
 
 // lm[n] = mu(n) lpf(n) for squarefree n in [2, y], 0 otherwise: a leaf's n
 // is valid at prime p when |lm[n]| > p. Built in blocks of n on `threads`
@@ -1374,7 +1442,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const std::vecto
         std::vector<std::exception_ptr> errors(workers);
         auto work = [&](unsigned w) {
             try {
-                std::vector<uint64_t> words(W + 8, 0); // the walk reads up to word W + 3
+                std::vector<uint64_t> words(W + 1, 0); // the walk reads word W at v = hi - 1
                 uint8_t* const B = reinterpret_cast<uint8_t*>(words.data());
                 std::vector<uint64_t> cpre(W / LMO_BLOCK_WORDS + 1); // the block counters' prefix sums
                 std::vector<uint32_t> ctr(W / LMO_BLOCK_WORDS);
@@ -1440,58 +1508,30 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const std::vecto
                             const HardLevel& h = L[l];
                             uint64_t cw = 0, cacc = 0; // set bits in words [0, cw)
                             uint64_t bi = 0, cb = 0;   // cw's block, and the set bits in the blocks before it
-                            // phi(v, b) minus the chunks before; v never below the last v asked.
-                            auto phi_at = [&](uint64_t v) __attribute__((always_inline)) {
-                                if constexpr (LMO_WALK) {
-                                    // v >= lo: the numbers <= v here are bits [0, e_bit), e_bit <= S.
-                                    // A later block: the counters up to its start, never the rest of
-                                    // the current one. Inside the block, the shorter side: from cw
-                                    // up (the same word, 43% of the leaves at 1e17-1e18, is a step of
-                                    // 0), or the block's counter minus the words from tw to its end.
-                                    const uint64_t e_bit = wheel_k(v) - k0, tw = e_bit >> 6, tb = tw / LMO_BLOCK_WORDS;
-                                    if (tb > bi) {
-                                        for (; bi < tb; ++bi) cb += ctr[bi];
-                                        cw = bi * LMO_BLOCK_WORDS;
-                                        cacc = cb;
-                                    }
-                                    const uint64_t bend = (bi + 1) * LMO_BLOCK_WORDS;
-                                    if (tw - cw <= bend - tw)
-                                        cacc += popcount_step(words.data(), cw, tw);
-                                    else
-                                        cacc = cb + ctr[bi] - popcount_words(words.data(), tw, bend);
-                                    cw = tw;
-                                    return A[l] + cacc +
-                                           static_cast<uint64_t>(
-                                               __builtin_popcountll(words[tw] & ((uint64_t{1} << (e_bit & 63)) - 1)));
+                            // phi(v, b) minus the chunks before, v >= lo given by its bit: the
+                            // numbers <= v here are bits [0, e_bit), e_bit <= S; v never below
+                            // the last v asked. Every leaf through the same steps: a later
+                            // block, the counters up to its start, never the rest of the
+                            // current one; inside the block, the shorter side: from cw up
+                            // (the same word, 43% of the leaves at 1e17-1e18, is a step of 0),
+                            // or the block's counter minus the words from tw to its end.
+                            auto phi_bit = [&](uint64_t e_bit) __attribute__((always_inline)) {
+                                const uint64_t tw = e_bit >> 6, tb = tw / LMO_BLOCK_WORDS;
+                                if (tb > bi) {
+                                    for (; bi < tb; ++bi) cb += ctr[bi];
+                                    cw = bi * LMO_BLOCK_WORDS;
+                                    cacc = cb;
                                 }
-                                const uint64_t kv = wheel_k(v); // bits [k0, kv) are the numbers <= v here
-                                uint64_t inseg = 0;
-                                if (kv > k0) {
-                                    const uint64_t e_bit = kv - k0, tw = e_bit >> 6;
-                                    if (cw < tw) {
-                                        // A later block: the counters up to its start, never the
-                                        // rest of the current one. Inside the block, the shorter
-                                        // side: from cw up, or the block's counter minus the
-                                        // words from tw to its end.
-                                        if (tw / LMO_BLOCK_WORDS > bi) {
-                                            for (const uint64_t tb = tw / LMO_BLOCK_WORDS; bi < tb; ++bi) cb += ctr[bi];
-                                            cw = bi * LMO_BLOCK_WORDS;
-                                            cacc = cb;
-                                        }
-                                        const uint64_t bend = (bi + 1) * LMO_BLOCK_WORDS;
-                                        if (tw - cw <= bend - tw)
-                                            cacc += popcount_words(words.data(), cw, tw);
-                                        else
-                                            cacc = cb + ctr[bi] - popcount_words(words.data(), tw, bend);
-                                        cw = tw;
-                                    }
-                                    inseg = cacc;
-                                    if (e_bit & 63)
-                                        inseg += static_cast<uint64_t>(
-                                            __builtin_popcountll(words[tw] & ((uint64_t{1} << (e_bit & 63)) - 1)));
-                                }
-                                return A[l] + inseg;
+                                const uint64_t bend = (bi + 1) * LMO_BLOCK_WORDS;
+                                if (tw - cw <= bend - tw)
+                                    cacc += popcount_step(words.data(), cw, tw);
+                                else
+                                    cacc = cb + ctr[bi] - popcount_words(words.data(), tw, bend);
+                                cw = tw;
+                                return A[l] + cacc +
+                                       static_cast<uint64_t>(__builtin_popcountll(words[tw] & ((uint64_t{1} << (e_bit & 63)) - 1)));
                             };
+                            auto phi_at = [&](uint64_t v) __attribute__((always_inline)) { return phi_bit(wheel_k(v) - k0); };
                             if (h.hu && h.hg < hi && h.hu >= lo) {
                                 // The hyperbola's v, ascending: G < H <= the events' < U.
                                 HypQ& z = hq[l];
@@ -1544,8 +1584,8 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const std::vecto
                             if (next_v[l] < hi) {
                                 // Leaves with v in [lo, hi), v ascending: the candidates n >
                                 // N / (p hi), walked down in batches. The qualifying ones are
-                                // gathered without a branch, their v divided independently of
-                                // each other, then counted in order.
+                                // gathered without a branch, their v divided and made bits
+                                // independently of each other, then counted in order.
                                 uint64_t pos = cur[l];
                                 const Cand* const cand = cands[l];
                                 const uint64_t lo_i = cand_lo[l], q = h.p, n_lo = div_cap(h.np, hi, UINT64_MAX);
@@ -1562,12 +1602,14 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const std::vecto
                                         be[nb] = cd.e;
                                         nb += static_cast<uint64_t>(cd.e < 0 ? -cd.e : cd.e) > q;
                                     } while (nb < LEAF_BATCH && pos > lo_i && cand[pos - 1].n > n_lo);
-                                    if constexpr (!WIDE<T> && LMO_FPDIV)
-                                        for (unsigned i = 0; i < nb; ++i) bv[i] = div_fp(np, bn[i]);
-                                    else
-                                        for (unsigned i = 0; i < nb; ++i) bv[i] = div64(np, bn[i]);
+                                    if constexpr (!WIDE<T> && LMO_FPDIV) {
+                                        for (unsigned i = nb; i % LEAF_LANES; ++i) bn[i] = 1;
+                                        leaf_bits(np, bn, nb, k0, bv);
+                                    } else {
+                                        for (unsigned i = 0; i < nb; ++i) bv[i] = wheel_k(div64(np, bn[i])) - k0;
+                                    }
                                     for (unsigned i = 0; i < nb; ++i) {
-                                        const uint64_t ph = phi_at(bv[i]);
+                                        const uint64_t ph = phi_bit(bv[i]);
                                         const uint64_t neg = be[i] > 0 ? ~uint64_t{0} : 0; // -mu(n) = -1
                                         sum += term<T>((ph ^ neg) - neg);
                                         gs += (1 ^ neg) - neg;

@@ -2634,6 +2634,103 @@ The fixed width counts more words than the branches skip. With the branches, sca
 words against 64: +5.3 / +5.6% at 1e17, +0.4 / -3.2% at 1e18. Nothing kept; 64 words stay for both
 popcounts.
 
+### D: the count walk with one masked word per step (kept, 2026-12-10)
+
+Per leaf, at 1e17 and 1e18 (an instrumented build): 43-44% in the same word as the leaf before, 11% in
+a later block (5 blocks ahead on average), and the steps forward from the last word counted are 0 or 1
+word for 68% of the leaves, 2-4 words for 14%, 5-7 for 5%, 8 or more for 13%. The test for the same
+word goes either way at random. The walk now takes every leaf through the same steps: the first word of
+the step counted masked (0 words when it is the same word), `popcount_words` only past it, the last
+word's tail masked instead of tested; the block change and the side of the block keep their branches.
+
+A first try counted 8 words (one masked AVX-512 load) or 4 masked scalar words per step instead of one:
+
+| machine (D, against the walk with its tests) | 8 / 4 words | 1 word |
+|---|---:|---:|
+| i5-11400F, AVX-512, 1e17 / 1e18 | -1.4 / -2.0% | -2.7 / -1.5% |
+| i5-11400F, scalar popcount, 1e17 / 1e18 | -1.1 / -1.2% | -2.1 / -1.8% |
+| i5-1235U, 1e17 / 1e18 | -3.4 / -3.6% | -4.4 / -4.1% |
+| i7-4770HQ (Mac 2015), 1e16 / 1e17 | +3.7 / +3.5% | -2.0 / -1.4% |
+| i7-620M (Mac 2010), 1e16 / 1e17 | +1.7 / +0.7% | -2.2 / -2.5% |
+
+Dev PC, whole run at 1e17: branch misses 0.31 G -> 0.27 G (vector), 0.44 G -> 0.38 G (scalar), for
++1.7 / +2.3% instructions; the 4 masked scalar words took the misses to 0.29 G for +6.4%.
+
+### D: primes 64 to 512 by whole turns (tried, reverted, 2026-12-10)
+
+The block-run crossing (64 <= q < 512, 11.6% of D's cycles at 1e18 on the dev PC) walks multiple by
+multiple and tests each byte against the block's end. A turn of such a prime is q <= 512 bytes, so its 8
+multiples fall in at most two 512-byte blocks: the try crossed whole turns unrolled like the primes past
+512, adding each hit to the first block's or the second's count by its offset, without a branch.
+
+| machine (D) | N | whole turns |
+|---|---|---:|
+| i5-11400F, AVX-512 | 1e17 / 1e18 | 0.0 / -0.1% |
+| i5-11400F, scalar popcount | 1e17 / 1e18 | +1.0 / 0.0% |
+| i5-1235U | 1e17 / 1e18 | -4.1 / -2.8% |
+| i7-4770HQ (Mac 2015) | 1e16 / 1e17 | -0.2 / 0.0% |
+| i7-620M (Mac 2010) | 1e16 / 1e17 | +4.9 / +4.8% |
+
+Instructions -0.3..-1.2% (the 1235U's 1e18: +3.6%, against -2.8% wall). The block-run's exit test is
+one miss per block, which the turn's offsets do not save; reverted.
+
+### D: the leaves' division and wheel index by vectors, before the walk (kept, `LMO_VLEAF`, 2026-12-10)
+
+An instrumented run at 1e16-1e18: 89.5% of the candidates a batch reads are leaves (37-45 leaves per
+batch), so a vector filter of the candidates (primecount's AVX2 compaction) has little to remove. The
+leaf's cost is its own: the division (`div_fp`) and `wheel_k(v)` (v / 30, v % 30, a table) were 10% of
+D's cycles at 1e18, scalar on AVX2, wheel_k inside the walk. `leaf_bits` now gives the walk each leaf's
+bit for the whole batch: the double quotient set right by its remainder, floor(v / 30) the same way,
+and v % 30's wheel index from 4-bit fields of two words, 8 (AVX-512DQ) or 4 (AVX2) at a time; or the
+same scalar loop, which still takes wheel_k out of the walk.
+
+| machine (D, against the walk with wheel_k inside) | scalar loop | vectors |
+|---|---:|---:|
+| i5-11400F, AVX-512, 1e17 / 1e18 | (0) | -8.4 / -8.8% against the scalar loop |
+| i5-11400F built without AVX-512, 1e17 / 1e18 | (0) | -2.0 / -2.6% against the scalar loop |
+| i5-1235U, 12 threads, 1e17 / 1e18 | -1.4 / -2.1% | +7.4 / +1.4% |
+| i5-1235U, 1 thread on a P-core, 1e16 | -1.8% | -3.3% |
+| i5-1235U, 1 thread on an E-core, 1e16 | -3.6% | +5.3% |
+| i7-4770HQ (Mac 2015), 1e16 / 1e17 | -1.3 / -0.8% | -4.4 / -3.7% |
+| i7-620M (Mac 2010, no AVX2), 1e16 / 1e17 | -1.3 / -1.3% | |
+
+Whole run on the dev PC at 1e17, AVX-512: instructions -5.9%, cycles -5.9%, total -5.2% (-4.8% at
+1e18). Gracemont's E-cores split each 256-bit operation in two, and the vector form has more of them
+than the scalar loop has instructions. Intel's hybrids are the AVX2 chips with AVX-VNNI, so with
+AVX-VNNI (Alder, Raptor, Arrow Lake) the scalar loop is used; the vectors with AVX-512DQ, or AVX2
+without AVX-VNNI.
+
+### count: Hirsch, Kessler and Mendlovic's O(sqrt N) method, against Gourdon (read, 2026-12-10)
+
+D. Hirsch, I. Kessler, U. Mendlovic, "Computing pi(N): an elementary approach in O~(sqrt N) time"
+(arXiv:2212.09857, v4 2023; code at github.com/PrimeCounting/PrimeCounting, C++ and Python, MIT). It is
+Legendre's sum over the squarefree d with primes <= sqrt(N), without recursion: the d are counted with
+their sign per cell of a log scale (the product of (1 - x^cell(p)) over those primes as a power
+series, by NTT), convolved with the count of integers per cell, and the pairs that the cells' rounding
+puts on the wrong side of N are set right by enumerating the numbers of a short interval (N, N + S]
+and their divisors made of those primes. Time O(sqrt(N) log^3 N), O(sqrt(N) log N (loglog N)^(3/2))
+with a better cell choice; space O~(sqrt N), or N^(8/15) traded for time.
+
+Their C++ code (commit ed2acec, 2022-12-31; built with GCC 15 after `-include cstdint -Wno-error`,
+its source untouched) on the i5-1235U, one thread pinned to a P-core, memory tradeoff 5 as in their
+README's table; count and primecount 9.1 on the same core, best of 3; pi checked against primecount at
+every N. HKM's README column is one core of an i3-1005G1 (Ice Lake, 3.4 GHz turbo).
+
+| N | HKM | HKM's README | count | primecount 9.1 | max RSS HKM / count |
+|---|---:|---:|---:|---:|---:|
+| 1e10 | 0.25 s | 1.23 s | < 0.01 s | < 0.01 s | 20 MB / 5.5 MB |
+| 1e11 | 1.30 s | 4.01 s | < 0.01 s | < 0.01 s | 69 MB / 5.6 MB |
+| 1e12 | 5.69 s | 14.6 s | 0.02 s | 0.01 s | 261 MB / 5.6 MB |
+| 1e13 | 22.2 s | 46.1 s | 0.05 s | 0.05 s | 1.03 GB / 6.5 MB |
+| 1e14 | 77.2 s | 127 s | 0.16 s | 0.19 s | 4.10 GB / 9.7 MB |
+
+On one machine, HKM takes ~480x count's time at 1e14 and 420x its memory. Its time grows x5.2, 4.4,
+3.9, 3.5 per decade from 1e10 to 1e14, falling toward sqrt(N)'s x3.2, and its memory x3.4-4.0; count
+grows x3.2-3.8 per decade (one thread on the i5-11400F: 0.051 / 0.166 / 0.60 / 2.27 s at 1e13-1e16).
+The gap barely closes in the range HKM can run (1e15 would need ~16 GB at tradeoff 5). The bounds alone,
+O(sqrt(N) log N (loglog N)^(3/2)) against O(N^(2/3) / log^2 N), meet near e^95 ~ 1e41 without
+constants. Not a path for `count`'s range (up to 1e16-1e20).
+
 ### A + C: pi(v) from a table per segment (kept, `AC_PI_SEG`, 2026-12-10)
 
 A+C is 8.25e9 reads of pi(N / (p q)) at 1e18, as many as primecount's (A does not depend on y), at
