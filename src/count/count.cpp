@@ -736,6 +736,12 @@ constexpr uint64_t LMO_PATTERN_WORDS = 7 * 11 * 13; // 1001 turns of 30 in bytes
 #ifndef LMO_BLOCK_WORDS_SET
 #define LMO_BLOCK_WORDS_SET 64
 #endif
+// The count walk: every leaf through the same steps, the same word as the
+// last leaf's and the last word's tail included (1), or tests that skip them (0).
+#ifndef LMO_WALK_SET
+#define LMO_WALK_SET 1
+#endif
+constexpr bool LMO_WALK = LMO_WALK_SET;
 #ifndef LMO_DIRECT_Q_SET
 #define LMO_DIRECT_Q_SET 512
 #endif
@@ -765,6 +771,36 @@ inline uint64_t popcount_words(const uint64_t* w, uint64_t a, uint64_t b) {
     uint64_t s = 0;
     for (; a < b; ++a) s += static_cast<uint64_t>(__builtin_popcountll(w[a]));
     return s;
+#endif
+}
+// The same for the walk's forward steps, nearly all of them 0 to 7 words: the
+// last up to 8 (vector) or 4 (scalar) words masked instead of looped over, so
+// that only longer steps take a branch. Reads up to 3 words past b.
+#ifndef LMO_STEP1_SET
+#define LMO_STEP1_SET 1
+#endif
+inline uint64_t popcount_step(const uint64_t* w, uint64_t a, uint64_t b) {
+#if LMO_STEP1_SET
+    // 68% of the steps are 0 or 1 word: that one masked, the rest only past it.
+    uint64_t s = static_cast<uint64_t>(__builtin_popcountll(w[a] & (uint64_t{0} - (a < b))));
+    if (a + 1 < b) s += popcount_words(w, a + 1, b);
+    return s;
+#elif defined(__AVX512VPOPCNTDQ__) && defined(__AVX512F__) && !defined(NO_VPOPCNT)
+    __m512i acc = _mm512_setzero_si512();
+    for (; a + 8 < b; a += 8) acc = _mm512_add_epi64(acc, _mm512_popcnt_epi64(_mm512_loadu_si512(w + a)));
+    acc = _mm512_add_epi64(acc, _mm512_popcnt_epi64(_mm512_maskz_loadu_epi64(
+                                    static_cast<__mmask8>((1u << (b - a)) - 1), w + a)));
+    return static_cast<uint64_t>(_mm512_reduce_add_epi64(acc));
+#else
+    uint64_t s = 0;
+    for (; a + 4 < b; a += 4)
+        s += static_cast<uint64_t>(__builtin_popcountll(w[a]) + __builtin_popcountll(w[a + 1]) +
+                                   __builtin_popcountll(w[a + 2]) + __builtin_popcountll(w[a + 3]));
+    const uint64_t n = b - a; // 0 to 4
+    return s + static_cast<uint64_t>(__builtin_popcountll(w[a] & (uint64_t{0} - (n > 0))) +
+                                     __builtin_popcountll(w[a + 1] & (uint64_t{0} - (n > 1))) +
+                                     __builtin_popcountll(w[a + 2] & (uint64_t{0} - (n > 2))) +
+                                     __builtin_popcountll(w[a + 3] & (uint64_t{0} - (n > 3))));
 #endif
 }
 
@@ -1338,7 +1374,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const std::vecto
         std::vector<std::exception_ptr> errors(workers);
         auto work = [&](unsigned w) {
             try {
-                std::vector<uint64_t> words(W);
+                std::vector<uint64_t> words(W + 8, 0); // the walk reads up to word W + 3
                 uint8_t* const B = reinterpret_cast<uint8_t*>(words.data());
                 std::vector<uint64_t> cpre(W / LMO_BLOCK_WORDS + 1); // the block counters' prefix sums
                 std::vector<uint32_t> ctr(W / LMO_BLOCK_WORDS);
@@ -1406,6 +1442,28 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const std::vecto
                             uint64_t bi = 0, cb = 0;   // cw's block, and the set bits in the blocks before it
                             // phi(v, b) minus the chunks before; v never below the last v asked.
                             auto phi_at = [&](uint64_t v) __attribute__((always_inline)) {
+                                if constexpr (LMO_WALK) {
+                                    // v >= lo: the numbers <= v here are bits [0, e_bit), e_bit <= S.
+                                    // A later block: the counters up to its start, never the rest of
+                                    // the current one. Inside the block, the shorter side: from cw
+                                    // up (the same word, 43% of the leaves at 1e17-1e18, is a step of
+                                    // 0), or the block's counter minus the words from tw to its end.
+                                    const uint64_t e_bit = wheel_k(v) - k0, tw = e_bit >> 6, tb = tw / LMO_BLOCK_WORDS;
+                                    if (tb > bi) {
+                                        for (; bi < tb; ++bi) cb += ctr[bi];
+                                        cw = bi * LMO_BLOCK_WORDS;
+                                        cacc = cb;
+                                    }
+                                    const uint64_t bend = (bi + 1) * LMO_BLOCK_WORDS;
+                                    if (tw - cw <= bend - tw)
+                                        cacc += popcount_step(words.data(), cw, tw);
+                                    else
+                                        cacc = cb + ctr[bi] - popcount_words(words.data(), tw, bend);
+                                    cw = tw;
+                                    return A[l] + cacc +
+                                           static_cast<uint64_t>(
+                                               __builtin_popcountll(words[tw] & ((uint64_t{1} << (e_bit & 63)) - 1)));
+                                }
                                 const uint64_t kv = wheel_k(v); // bits [k0, kv) are the numbers <= v here
                                 uint64_t inseg = 0;
                                 if (kv > k0) {
