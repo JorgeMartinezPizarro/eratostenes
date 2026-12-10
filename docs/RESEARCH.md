@@ -727,6 +727,19 @@ Full counts tie (5 interleaved rounds, dev PC: 1e9-1e12 at 12 threads and 1e10-1
 wall). Kept as the only base sieve (first as `ERA_BASE_ALIGN`); the checked kernel is gone. The
 i5-13500 (20 threads, no memory cap) is unmeasured.
 
+### The base-prime sieve past a 2 GiB bitmap: a prime's start wrapped to negative (fixed, 2026-12-11)
+
+`count 1e22` crashed at once (found on the i5-13500). Each crossing prime starts at its first hit at or
+past the part's start, as a byte position relative to the part, kept in 32 bits and read back signed
+(a negative one is a turn begun before the part). A prime whose square lies more than 2^31 bytes past
+the part's start wrapped to negative and was written as such: p^2 > 30 * 2^31, p > ~253,800, so
+sqrt(sqrt(N)) past it, N > ~4.2e21. Those primes have nothing to cross in that part; the sieve now
+stops at the first whose square is past the part's last number (the list is ascending). The bitmap at
+limits 1e10, 7e10 and 1e11 gives primecount's pi at six points each; the main sieve ties primecount at
+1e3-1e11 on 1, 5 and 12 threads. `count 1e22` then sieves the 4,118,054,813 base primes in 11.6 s on the
+dev PC and stops for memory (11 GB in WSL against ~20 GB needed: the pi index ~6.7 GB, mu/lpf at
+y = 2^31 ~8.6 GB).
+
 ### `cross_off_medium`: 4-way interleaved stepping (tried, reverted)
 
 Four primes' independent chains in one loop, to hide mispredict/load latency (not SIMD;

@@ -174,8 +174,12 @@ inline BasePrimes sieve_base_primes(uint64_t limit, const Presieve& presieve, un
             // all the same. A turn that began before the part is finished in
             // the first window (pend), then aligned.
             std::vector<erat::DenseState> lo[8], hi[8], pend;
-            const uint64_t low_n = wheel_number(k_lo);
+            const uint64_t low_n = wheel_number(k_lo), high_n = wheel_number(k_hi - 1);
             for (uint64_t p : sp) {
+                // A square past the part: nothing to cross here, and its first
+                // hit's pos would pass 2^31 from the part start once the bitmap
+                // does (sqrt(N) past ~6.4e10), read back as a negative pend.
+                if (p * p > high_n) break; // sp ascending
                 const erat::DenseState d = erat::small_state(p, std::max(p * p, low_n), k_lo);
                 const uint64_t qp = d.qw >> 6, pr = (d.qw >> 3) & 7;
                 const int64_t base = static_cast<int32_t>(d.pos);

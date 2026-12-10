@@ -1048,6 +1048,61 @@ uint64_t sum_pi_seg(const PiSeg& S, const Recips& R, uint64_t X, uint64_t lo, ui
     return s;
 }
 
+// The same reads from a table per pair of numbers: u[i] = the primes in
+// [low, low + 2i], 16 bits each (a byte per number). An even v is no prime
+// past 2, so pi(low + d) = base + u[(d + 1) / 2] for d even or odd: no v / 30,
+// no v mod 30, no second table, a shift and one load per read.
+#ifndef AC_PI_PAIRS_SET
+#define AC_PI_PAIRS_SET 1
+#endif
+constexpr bool AC_PI_PAIRS = AC_PI_PAIRS_SET;
+struct PairLut {
+    uint8_t v[256][16]; // [byte][k]: its bits of the wheel numbers <= 2k in the turn (k = 15: all)
+};
+constexpr PairLut make_pair_lut() {
+    PairLut t{};
+    for (unsigned b = 0; b < 256; ++b)
+        for (unsigned k = 0; k < 16; ++k) t.v[b][k] = PI_LUT.v[b][std::min(2 * k, unsigned{WHEEL_MOD} - 1)];
+    return t;
+}
+constexpr PairLut PAIR_LUT = make_pair_lut();
+struct PiPairs {
+    std::vector<uint16_t> u;
+    uint64_t low1 = 0; // low - 1
+    uint64_t base = 0; // pi(low - 1)
+    // low > 0 a multiple of 240, high - low <= 2^16 numbers' worth of counts.
+    void build(const Counter& C, uint64_t low, uint64_t high) {
+        const uint64_t w0 = low / 240, nq = (high - low + WHEEL_MOD - 1) / WHEEL_MOD;
+        if (u.size() < 15 * nq + 1) u.resize(15 * nq + 1);
+        low1 = low - 1;
+        base = WHEEL_PRIMES.size() + C.pi_words[w0].before;
+        uint16_t rel = 0;
+        // Per turn of 30, 16 entries from k = 0: the 16th is the next turn's first.
+        for (uint64_t i = 0; i + 1 < nq; ++i) {
+            const uint8_t* const row = PAIR_LUT.v[(C.pi_words[w0 + i / 8].bits >> (8 * (i % 8))) & 255];
+            uint16_t* const d = u.data() + 15 * i;
+            for (unsigned k = 0; k < 16; ++k) d[k] = static_cast<uint16_t>(rel + row[k]);
+            rel = d[15];
+        }
+        const uint8_t* const row = PAIR_LUT.v[(C.pi_words[w0 + (nq - 1) / 8].bits >> (8 * ((nq - 1) % 8))) & 255];
+        for (unsigned k = 0; k < 16; ++k) u[15 * (nq - 1) + k] = static_cast<uint16_t>(rel + row[k]);
+    }
+};
+uint64_t sum_pi_pairs(const PiPairs& S, const Recips& R, uint64_t X, uint64_t lo, uint64_t hi) {
+    const uint64_t* const m = R.m.data();
+    const uint8_t* const sh = R.sh.data();
+    const uint16_t* const u = S.u.data();
+    const uint64_t l1 = S.low1;
+    auto pi = [&](uint64_t j) __attribute__((always_inline)) {
+        const uint64_t v = static_cast<uint64_t>((static_cast<unsigned __int128>(X) * m[j]) >> 64) >> sh[j];
+        return uint64_t{u[(v - l1) >> 1]};
+    };
+    uint64_t s = (hi - lo) * S.base, j = lo;
+    for (; j + 4 <= hi; j += 4) s += pi(j) + pi(j + 1) + pi(j + 2) + pi(j + 3);
+    for (; j < hi; ++j) s += pi(j);
+    return s;
+}
+
 template <typename T>
 struct HardLevel {
     uint64_t p = 0;               // p_i
@@ -1899,6 +1954,7 @@ GourdonTerms gourdon_terms(T N, uint64_t y, const Counter& C, const std::vector<
 #define AC_SEG_WORDS_SET 512
 #endif
 constexpr uint64_t AC_SEG_WORDS = AC_SEG_WORDS_SET;
+static_assert(!AC_PI_PAIRS || AC_SEG_WORDS * 64 < 65536, "PiPairs counts a segment's primes in 16 bits");
 
 struct AcStats {
     uint64_t c_primes = 0, a_primes = 0;
@@ -1999,6 +2055,7 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
         T sum = 0;
         uint64_t nr = 0, nr3 = 0;
         PiSeg seg;
+        PiPairs pairs;
         for (uint64_t t; (t = next.fetch_add(1, std::memory_order_relaxed)) < tasks;) {
             if (t < n1) { // C's leaves p q r of one p: -(pi(v) - b + 2)
                 const uint64_t i = i_c + t, p = C.p[i], b = i + 1, X = div64(N, p), m_min = X / p / p;
@@ -2016,7 +2073,12 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
             }
             const uint64_t low = (t - n1) * SEG, high = std::min(end, low + SEG);
             const bool by_seg = AC_PI_SEG && low > 0; // the first segment's v < 7 need upto's own count
-            if (by_seg) seg.build(C, low, high);
+            if (by_seg) {
+                if constexpr (AC_PI_PAIRS)
+                    pairs.build(C, low, high);
+                else
+                    seg.build(C, low, high);
+            }
             auto visit = [&](const Prime& e) {
                 if (e.vmax < low || e.vmin >= high) return;
                 const uint64_t X = e.X;
@@ -2027,7 +2089,9 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
                     if (lo >= hi) continue;
                     uint64_t s;
                     if (by_seg && X < (uint64_t{1} << RECIP_BITS) && hi <= R.size())
-                        s = v32 ? sum_pi_seg<true>(seg, R, X, lo, hi) : sum_pi_seg<false>(seg, R, X, lo, hi);
+                        s = AC_PI_PAIRS ? sum_pi_pairs(pairs, R, X, lo, hi)
+                            : v32       ? sum_pi_seg<true>(seg, R, X, lo, hi)
+                                        : sum_pi_seg<false>(seg, R, X, lo, hi);
                     else
                         s = sum_pi_quot(C, R, X, lo, hi);
                     sum += T(e.r[r].w) * s;
