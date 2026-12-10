@@ -1,0 +1,2342 @@
+// count: pi(N) from composites counted, not primes sieved one by one, on
+// eratostenes' own base-prime sieve, up to sqrt(N) only.
+//
+// By default pi(N) comes from Gourdon's algorithm (see "Gourdon's algorithm"
+// below), which splits the same special leaves another way; --lmo,
+// --legendre, --groups and --p2-rec take the formula that follows.
+//
+// N past 2^64: Gourdon's arithmetic is 128-bit (so the terms past 2^63 are
+// exact), and the base-prime sieve's window now grows with isqrt(limit), so
+// sqrt(N) may pass 2^32. The ceiling (COUNT_MAX) is then set by the quotient
+// N/x each term meets, which must stay below 2^64 (one divq; the largest is
+// about N^(3/4), safe past 10^24), and in practice by the RAM the count index
+// needs: ~16 bytes per 240 numbers over [1, sqrt(N)] (~10 GiB at 10^22, ~32
+// GiB at 10^23). y is capped at INT32_MAX (cut_y) so the base-prime list and
+// the hard leaves' candidates stay in 32 bits. The next wall is the count
+// index itself: streaming the base primes by segments instead of storing the
+// whole sqrt(N) bitmap would drop the memory from sqrt(N) to ~N^(1/3).
+//
+// For any x, with T(x) = the primes <= x^(1/3) and S(x) = the primes in
+// (x^(1/3), x^(1/2)], and c(1, x) = the composites in [1, x]:
+//
+//   pi(x) = x - 1 - c(1, x)
+//   c(1, x) = M(x) - |T(x)| + P2(x)
+//     M(x)  = the numbers in [1, x] with a prime factor in T(x):
+//             inclusion-exclusion over T(x), sum (multiples of each p)
+//             - sum (multiples of each pair) + sum (multiples of each trio)
+//             - ...; minus |T(x)|, since each prime of T(x) is a multiple of
+//             itself and not composite. M(x) = x - phi(x, |T(x)|), where
+//             phi(x, b) counts the numbers in [1, x] divisible by none of
+//             the first b primes.
+//     P2(x) = the composites with no prime factor in T(x). All their prime
+//             factors are > x^(1/3), so they have exactly two (three would
+//             pass x): p * q with p in S(x) and p <= q <= x / p, that is, for
+//             each p in S(x), the primes in [p, x / p]:
+//             p(p, x / p) = pi(x / p) - pi(p - 1).
+//
+// The cut y: T may take the primes up to any y in [N^(1/3), N^(1/2)], not
+// only N^(1/3): P2 stays two factors (three primes past y pass N), with S =
+// the primes in (y, sqrt(N)]. --alpha sets y = alpha N^(1/3) (default: by
+// N, see alpha_default; alpha_gourdon for Gourdon). A larger y shrinks both
+// ranges sieved past sqrt(N), LMO's hard leaves [1, N / y) and P2's
+// (sqrt(N), N / y], and grows the leaves counted one by one (ordinary and
+// easy, about pi(y)^2 / 2).
+//
+// The values N / p lie in (sqrt(N), N / y]. Every pi(N / p) comes from
+// one pass of eratostenes' segmented sieve over that range (p2_by_sieve):
+// its own engine (SegmentSieve, every tier), each segment handed to a sink
+// that reads the count at the N / p falling inside it. Memory: a segment
+// per thread and the base primes up to N^(1/3), never a table up to
+// N^(2/3). The primes up to sqrt(N) (for T, S and pi(p - 1)) come from the
+// base sieve, with its count index for pi(v) at v <= sqrt(N).
+//
+// --p2-rec instead solves each pi(N / p) again by the same formula, with the
+// primes up to sqrt(N / p) <= sqrt(N): the recursion ends where the value is
+// at most sqrt(N), read from the count index. One level of recursion: one
+// level down, x^(2/3) <= N^(4/9) < sqrt(N).
+//
+// T(x) takes the primes up to x^(1/3) inclusive, so that x = p^3 (8, 27,
+// 125...) falls in M and not in a third factor of P2.
+//
+// phi(N, a), three ways (the same terms, grouped differently):
+//
+//   --lmo, Lagarias-Miller-Odlyzko: Legendre's tree (below) cut where the
+//   product of its primes passes the cut y (phi_lmo; N^(1/3) and up). Node n (a squarefree
+//   product of primes in (p_6, p_a]) stands for mu(n) phi(N / n, b); a node
+//   n <= y is split, one with n > y is a leaf:
+//     ordinary leaves: every n <= y, mu(n) phi(N / n, 6), from the table.
+//     special leaves: n <= y < n p_i with p_6 < p_i < lpf(n), the value
+//       -mu(n) phi(v, i - 1) at v = N / (n p_i) < N / y. Two kinds:
+//       easy, v < p_i^2: phi(v, i - 1) = pi(v) - i + 2 (1 if v < p_i), and
+//         v < sqrt(N) there, so pi(v) comes from the count index;
+//       hard, v >= p_i^2 (only for p_i <= N^(1/4)): one segmented sieve over
+//         [1, N / y) that crosses the primes off one at a time, counting
+//         the numbers left; between p_(i-1) and p_i it reads phi(v, i - 1)
+//         at every hard leaf of that level inside the segment.
+//   About N^(2/3) work instead of the whole tree's ~N^0.92.
+//
+//   --groups: every group of primes of T(x) one by one, a group d = p1 * ...
+//     * pk adding (-1)^k floor(x / d), walked by its largest prime; once the
+//     next prime passes x / d, every later one does too, so the branch stops
+//     there. One term per squarefree d <= x made of primes of T(x): about
+//     0.03 x of them, linear in x.
+//
+//   --legendre, the whole of Legendre's recursion on the first b primes,
+//     phi(x, b) = phi(x, b - 1) - phi(x / p_b, b - 1), unrolled as
+//     phi(x, b) = phi(x, 6) - sum over i in (6, b] of phi(x / p_i, i - 1),
+//   which lets whole subtrees end in one step:
+//     a) the primorial table: phi(x, b) for b <= 6 is periodic modulo
+//        2*3*5*7*11*13 = 30030, phi(x, 6) = (x div 30030) * 5760
+//        + table[x mod 30030]: the 64 groups of those six primes in one read.
+//     b) the count: if x < p_(b+1)^2, the numbers in [1, x] with no factor
+//        among the first b primes are 1 and the primes in (p_b, x], so
+//        phi(x, b) = pi(x) - b + 1, read from the sieve's count index when
+//        x <= sqrt(N); and 1 when x < p_(b+1). In the loop, once
+//        x / p_i < p_i, every remaining term is 1 (p_i <= x) or 0: counted at
+//        once.
+//
+// Arithmetic is mod 2^64 (unsigned): the partial sums of the signed terms
+// pass 2^63 near the top of the 64-bit range, the result never does. Past
+// 2^64 - 1 (up to COUNT_MAX), or with --int128, Gourdon's algorithm runs on
+// 128 bits: N and the sums in 128, every quotient N / x it meets below 2^64
+// (one divq), the primes listed in 32 bits up to max(y, N^(3/8)) and read from
+// the count index past that.
+
+#include <algorithm>
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <exception>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+#include "arg_parser.hpp"
+#include "base_sieve.hpp"
+#include "colors.hpp"
+#include "presieve.hpp"
+#include "segment_sieve.hpp"
+#include "tuning.hpp"
+#include "wheel.hpp"
+
+namespace {
+
+using u128 = unsigned __int128;
+using i128 = __int128;
+
+// N's type: uint64_t up to 2^64 - 1, u128 past it (Gourdon only).
+template <typename T>
+constexpr bool WIDE = std::is_same_v<T, u128>;
+
+// The largest N. The base-prime sieve's window now grows with isqrt(limit)
+// (base_sieve.hpp), so sqrt(N) may pass 2^32; the ceiling is instead the
+// quotient N/x each Gourdon term meets, which must stay below 2^64 for its one
+// divq (the largest is ~N^(3/4): at 10^24 that is ~1.8e17, far under 2^64).
+// Memory (the count index, ~16 bytes per 240 numbers over [1, sqrt(N)]) is the
+// binding limit well before this: ~32 GiB at 10^23, ~100 GiB at 10^24.
+constexpr u128 COUNT_MAX = u128{1000000000000ULL} * 1000000000000ULL; // 10^24
+
+uint64_t icbrt(u128 n) {
+    auto cube = [](uint64_t x) { return u128{x} * x * x; };
+    uint64_t c = static_cast<uint64_t>(std::cbrt(static_cast<long double>(n)));
+    while (c > 0 && cube(c) > n) --c;
+    while (cube(c + 1) <= n) ++c;
+    return c;
+}
+uint64_t isqrt(u128 n) {
+    if (n <= UINT64_MAX) return ::isqrt(static_cast<uint64_t>(n)); // base_sieve.hpp's, in the global namespace
+    uint64_t s = static_cast<uint64_t>(std::sqrt(static_cast<long double>(n)));
+    while (u128{s} * s > n) --s;
+    while (s < UINT64_MAX && u128{s + 1} * (s + 1) <= n) ++s;
+    return s;
+}
+
+// floor(x / d) when it is below 2^64 (x < d 2^64): for a 128-bit x one divq,
+// the same instruction as a 64-bit division.
+inline uint64_t div64(uint64_t x, uint64_t d) { return x / d; }
+inline uint64_t div64(u128 x, uint64_t d) {
+#if defined(__x86_64__)
+    uint64_t q, r;
+    __asm__("divq %[d]" : "=a"(q), "=d"(r) : [d] "r"(d), "a"(static_cast<uint64_t>(x)), "d"(static_cast<uint64_t>(x >> 64)));
+    return q;
+#else
+    return static_cast<uint64_t>(x / d);
+#endif
+}
+// min(floor(x / d), cap), for any x.
+template <typename T>
+inline uint64_t div_cap(T x, uint64_t d, uint64_t cap) {
+    if constexpr (WIDE<T>) {
+        if (static_cast<uint64_t>(x >> 64) >= d) return cap;
+    }
+    return std::min(div64(x, d), cap);
+}
+// A signed 64-bit term (its true value below 2^63 in size, kept mod 2^64) in
+// T's arithmetic: sign-extended for 128 bits.
+template <typename T>
+inline T term(uint64_t v) {
+    return static_cast<T>(static_cast<int64_t>(v));
+}
+template <typename T>
+inline bool fits64(T v) {
+    if constexpr (WIDE<T>) return v <= UINT64_MAX;
+    else return true;
+}
+
+std::string to_dec(u128 v) {
+    std::string s;
+    do {
+        s.push_back(static_cast<char>('0' + static_cast<int>(v % 10)));
+        v /= 10;
+    } while (v);
+    return std::string(s.rbegin(), s.rend());
+}
+std::string thousands(u128 v) {
+    const std::string d = to_dec(v);
+    std::string out;
+    for (size_t i = 0; i < d.size(); ++i) {
+        if (i && (d.size() - i) % 3 == 0) out.push_back(',');
+        out.push_back(d[i]);
+    }
+    return out;
+}
+// A term of either width, signed: mod 2^64 for a 64-bit run, mod 2^128 wide.
+std::string thousands_signed(u128 v, bool wide) {
+    const i128 s = wide ? static_cast<i128>(v) : static_cast<i128>(static_cast<int64_t>(static_cast<uint64_t>(v)));
+    return s < 0 ? "-" + thousands(static_cast<u128>(-s)) : thousands(static_cast<u128>(s));
+}
+
+// The primorial table: phi(x, b) for b <= TINY, the first six primes, from
+// x's remainder modulo their product.
+constexpr uint64_t TINY = 6;
+class Tiny {
+public:
+    Tiny() {
+        constexpr uint64_t PR[TINY] = {2, 3, 5, 7, 11, 13};
+        for (uint64_t b = 1; b <= TINY; ++b) {
+            t_[b].resize(PROD[b]);
+            uint16_t c = 0;
+            for (uint64_t r = 0; r < PROD[b]; ++r) {
+                bool coprime = r > 0;
+                for (uint64_t k = 0; k < b && coprime; ++k) coprime = r % PR[k] != 0;
+                c = static_cast<uint16_t>(c + coprime);
+                t_[b][r] = c; // phi(r, b): [1, r] inclusive
+            }
+        }
+    }
+    // Constant divisors per case: a multiply and a shift, not a division.
+    uint64_t operator()(uint64_t x, uint64_t b) const {
+        switch (b) {
+            case 0: return x;
+            case 1: return get<1>(x);
+            case 2: return get<2>(x);
+            case 3: return get<3>(x);
+            case 4: return get<4>(x);
+            case 5: return get<5>(x);
+            default: return get<6>(x);
+        }
+    }
+    // The same for a 128-bit x (by 128-bit divisions: only Phi0's few n
+    // below N / 2^64 meet one).
+    u128 wide(u128 x, uint64_t b) const {
+        if (x <= UINT64_MAX) return (*this)(static_cast<uint64_t>(x), b);
+        if (b == 0) return x;
+        b = std::min(b, TINY);
+        return x / PROD[b] * TOT[b] + t_[b][static_cast<uint64_t>(x % PROD[b])];
+    }
+
+private:
+    static constexpr uint64_t PROD[TINY + 1] = {1, 2, 6, 30, 210, 2310, 30030};
+    static constexpr uint64_t TOT[TINY + 1] = {1, 1, 2, 8, 48, 480, 5760}; // phi(PROD[b], b)
+    template <uint64_t B>
+    uint64_t get(uint64_t x) const {
+        return x / PROD[B] * TOT[B] + t_[B][x % PROD[B]];
+    }
+    std::vector<uint16_t> t_[TINY + 1]; // t_[b][r] = phi(r, b), r < PROD[b]
+};
+// phi(x, b) from the primorial table, for x of either width.
+template <typename T>
+inline T tiny_at(const Tiny& tiny, T x, uint64_t b) {
+    if constexpr (WIDE<T>) return tiny.wide(x, b);
+    else return tiny(x, b);
+}
+
+// Counters, per thread.
+struct Stats {
+    uint64_t nodes_n = 0;   // phi nodes (with --groups: terms) of N itself
+    uint64_t nodes_rec = 0; // ... of the pi(N / p) solved again
+    uint64_t recursive = 0; // pi(N / p) solved again by the formula
+    uint64_t trivial = 0;   // pi(N / p) read from the count index
+    uint64_t lookups = 0;   // every pi(v) read from it, at any level
+};
+
+// pi(v) for v <= sqrt(N) in one cache line: per word of the sieve's wheel
+// bitmap (bit k set: wheel_number(k) is prime), the word and the bitmap
+// primes before it. 16 bytes per 240 numbers: 67 MB at N = 1e18.
+struct PiWord {
+    uint64_t bits;
+    uint64_t before;
+};
+// Wheel indices whose number is <= r within one turn, for r in [0, 30).
+struct K30Table {
+    uint8_t v[WHEEL_MOD];
+};
+constexpr K30Table make_k30() {
+    K30Table t{};
+    for (uint64_t r = 0; r < WHEEL_MOD; ++r) {
+        uint8_t c = 0;
+        for (uint64_t w : WHEEL_R) c = static_cast<uint8_t>(c + (w <= r));
+        t.v[r] = c;
+    }
+    return t;
+}
+constexpr K30Table K30 = make_k30();
+
+// The sieve's result and phi on it. The list: the primes up to sqrt(N) (with
+// Gourdon only up to max(y, N^(3/8)), every prime it lists), in increasing
+// order, as 32-bit values, then a sentinel above any quotient phi meets;
+// pi(p - 1) for a listed p is its index. The count table: pi(v) at any v <=
+// sqrt(N), one word read and one popcount; prime_at and PrimeWalk read the
+// primes past the list from its bitmap.
+struct Counter {
+    std::vector<PiWord> pi_words; // the bitmap's words, then a sentinel {0, all}
+    std::vector<uint32_t> p; // size n + 1, p[n] = UINT32_MAX
+    uint64_t n = 0;          // primes listed
+    uint64_t limit = 0;      // sqrt(N)
+    bool groups = false;
+    Tiny tiny;
+
+    // p_(i+1), for any i < pi(limit). Past the list, the bitmap's word that
+    // holds it (by binary search on the counts before each word), and the
+    // bit (by clearing the lower set bits).
+    uint64_t prime_at(uint64_t i) const {
+        if (i < n) return p[i];
+        if (i < WHEEL_PRIMES.size()) return WHEEL_PRIMES[i];
+        const uint64_t r = i - WHEEL_PRIMES.size();
+        const uint64_t w = word_of(r);
+        uint64_t x = pi_words[w].bits;
+        for (uint64_t j = pi_words[w].before; j < r; ++j) x &= x - 1;
+        return wheel_number(w * 64 + static_cast<uint64_t>(__builtin_ctzll(x)));
+    }
+    // The bitmap word holding its r-th prime (from 0).
+    uint64_t word_of(uint64_t r) const {
+        return static_cast<uint64_t>(std::upper_bound(pi_words.begin(), pi_words.end() - 1, r,
+                                                      [](uint64_t v, const PiWord& x) { return v < x.before; }) -
+                                     pi_words.begin()) -
+               1;
+    }
+
+    // Primes <= v, for v <= limit.
+    uint64_t upto(uint64_t v) const {
+        if (v < FIRST_WHEEL_PRIME) {
+            uint64_t c = 0;
+            for (uint64_t q : WHEEL_PRIMES) c += q <= v;
+            return c;
+        }
+        const uint64_t k = v / WHEEL_MOD * WHEEL_SIZE + K30.v[v % WHEEL_MOD]; // wheel indices with a number <= v
+        const PiWord& w = pi_words[k >> 6];
+        return WHEEL_PRIMES.size() + w.before +
+               static_cast<uint64_t>(__builtin_popcountll(w.bits & ((uint64_t{1} << (k & 63)) - 1)));
+    }
+
+    // --groups. g(x, i, a): the numbers in [1, x] divisible by none of
+    // p[i..a); one term per squarefree d made of them, each multiple counted
+    // under its largest prime p[j] (the quotient has none of p[j+1..a)):
+    //   g(x, i) = x - sum over j in [i, a) of g(floor(x / p[j]), j + 1).
+    // A quotient below the next prime is a leaf, the quotient itself, taken
+    // without a call.
+    template <typename U>
+    uint64_t g(U x, uint64_t i, uint64_t a, uint64_t& nodes) const {
+        uint64_t s = x;
+        ++nodes;
+        for (uint64_t j = i; j < a && p[j] <= x; ++j) {
+            const U y = x / p[j];
+            if (y < p[j + 1]) {
+                s -= y;
+                ++nodes;
+            } else {
+                s -= g<U>(y, j + 1, a, nodes);
+            }
+        }
+        return s;
+    }
+    uint64_t g_any(uint64_t x, uint64_t i, uint64_t a, uint64_t& nodes) const {
+        if (x <= UINT32_MAX) return g<uint32_t>(static_cast<uint32_t>(x), i, a, nodes);
+        uint64_t s = x;
+        ++nodes;
+        for (uint64_t j = i; j < a && p[j] <= x; ++j) s -= g_any(x / p[j], j + 1, a, nodes);
+        return s;
+    }
+
+    // Legendre. phi(x, b) in one step when a shortcut applies: the primorial
+    // table (b <= TINY), 1 below the next prime, pi(x) - b + 1 below its
+    // square (x <= sqrt(N), in the count index).
+    bool shortcut(uint64_t x, uint64_t b, uint64_t& v) const {
+        if (b <= TINY) {
+            v = tiny(x, b);
+            return true;
+        }
+        if (b < n) {
+            const uint64_t q = p[b]; // p_(b+1)
+            if (x < q) {
+                v = x > 0;
+                return true;
+            }
+            if (x <= limit && x / q < q) {
+                v = upto(x) - b + 1;
+                return true;
+            }
+        }
+        return false;
+    }
+    // In phi(x, b)'s loop, at the first i with x / p_i < p_i: the terms from
+    // i to b, each 1 if p_i <= x, else 0.
+    uint64_t tail_ones(uint64_t x, uint64_t i, uint64_t b) const {
+        return (x >= p[b - 1] ? b : upto(x)) - (i - 1); // x < p_b <= x^(1/3) of the top: counted
+    }
+    template <typename U>
+    uint64_t phi(U x, uint64_t b, uint64_t& nodes) const {
+        ++nodes;
+        uint64_t v;
+        if (shortcut(x, b, v)) return v;
+        uint64_t s = tiny(x, TINY);
+        for (uint64_t i = TINY + 1; i <= b; ++i) {
+            const U q = p[i - 1]; // p_i
+            const U y = x / q;
+            if (y < q) {
+                s -= tail_ones(x, i, b);
+                break;
+            }
+            if constexpr (std::is_same_v<U, uint64_t>) {
+                s -= y <= UINT32_MAX ? phi<uint32_t>(static_cast<uint32_t>(y), i - 1, nodes) : phi<U>(y, i - 1, nodes);
+            } else {
+                s -= phi<U>(y, i - 1, nodes);
+            }
+        }
+        return s;
+    }
+    uint64_t phi_any(uint64_t x, uint64_t b, uint64_t& nodes) const {
+        return x <= UINT32_MAX ? phi<uint32_t>(static_cast<uint32_t>(x), b, nodes) : phi<uint64_t>(x, b, nodes);
+    }
+
+    // phi(x, a), excluding every prime of T(x) = p[0..a), either way.
+    uint64_t phi_all(uint64_t x, uint64_t a, uint64_t& nodes) const {
+        return groups ? g_any(x, 0, a, nodes) : phi_any(x, a, nodes);
+    }
+};
+
+// pi(x) by the formula, one thread: the count index for x <= sqrt(N), else
+// T(x), S(x) and pi(x / p) for p in S(x), recursively.
+uint64_t pi_rec(uint64_t x, const Counter& C, Stats& st) {
+    if (x <= C.limit) {
+        ++st.lookups;
+        return C.upto(x);
+    }
+    const uint64_t a = C.upto(icbrt(x)); // T(x) = p[0..a)
+    const uint64_t b = C.upto(isqrt(x)); // S(x) = p[a..b)
+    const uint64_t m = x - C.phi_all(x, a, st.nodes_rec);
+    uint64_t p2 = 0;
+    for (uint64_t k = a; k < b; ++k) p2 += pi_rec(x / C.p[k], C, st) - k; // p(p, x / p) = pi(x / p) - pi(p - 1)
+    return x - 1 - (m - a + p2);
+}
+
+// A sink for SegmentSieve::sieve_and_emit that counts a chunk's primes and
+// notes the count at each checkpoint inside it: kc[j] is the wheel index
+// just past the number v_j (wheel_count_upto(v_j)), so at[j] = the chunk's
+// primes below kc[j]. A segment's bit i is wheel index k_low + i, clear
+// when prime.
+// Checkpoint j is v_j = N / p_(b - j), ascending in j, at wheel index
+// kc = wheel_count_upto(v_j); only the sum over them of the primes up to
+// each is kept.
+// The primes down from p_(i+1): the list, and past it the count index's
+// bitmap, a set bit at a time.
+struct PrimeWalk {
+    const Counter* C = nullptr;
+    uint64_t i = 0, value = 0;
+    uint64_t w = 0, bits = 0; // past the list: value's word, its set bits below value
+    void seek(uint64_t idx) {
+        i = idx;
+        if (i < C->n) {
+            value = C->p[i];
+            return;
+        }
+        const uint64_t r = i - WHEEL_PRIMES.size();
+        w = C->word_of(r);
+        uint64_t x = C->pi_words[w].bits;
+        for (uint64_t j = C->pi_words[w].before; j < r; ++j) x &= x - 1;
+        const uint64_t bit = static_cast<uint64_t>(__builtin_ctzll(x));
+        bits = C->pi_words[w].bits & ((uint64_t{1} << bit) - 1);
+        value = wheel_number(w * 64 + bit);
+    }
+    void prev() {
+        if (--i < C->n) {
+            value = C->p[i];
+            return;
+        }
+        while (bits == 0) bits = C->pi_words[--w].bits;
+        const uint64_t bit = 63 - static_cast<uint64_t>(__builtin_clzll(bits));
+        bits &= (uint64_t{1} << bit) - 1;
+        value = wheel_number(w * 64 + bit);
+    }
+};
+template <typename T>
+struct CheckpointSink {
+    T n;
+    uint64_t b;
+    size_t next, end;   // the chunk's checkpoints, ascending, all > its first index
+    PrimeWalk walk;     // at p_(b - next)
+    uint64_t kc = 0;    // checkpoint next's
+    uint64_t total = 0; // the chunk's primes so far
+    T sum = 0;          // over its checkpoints so far, the chunk's primes up to them
+
+    void start() {
+        if (next < end) walk.seek(b - 1 - next);
+        load();
+    }
+    void load() { kc = next < end ? wheel_count_upto(div64(n, walk.value)) : UINT64_MAX; }
+    void advance() {
+        if (++next < end) walk.prev();
+        load();
+    }
+    uint64_t write_segment(const uint64_t* words, uint64_t k_low, uint64_t count) {
+        uint64_t w = 0, primes = 0; // primes in words [0, w)
+        auto zeros_below = [&](uint64_t bits) { // primes among the segment's first `bits` bits
+            for (; w < bits / 64; ++w) primes += 64 - static_cast<uint64_t>(__builtin_popcountll(words[w]));
+            const uint64_t r = bits & 63;
+            return primes + (r ? static_cast<uint64_t>(__builtin_popcountll(~words[w] & ((uint64_t{1} << r) - 1))) : 0);
+        };
+        for (; kc <= k_low + count; advance()) sum += total + zeros_below(kc - k_low);
+        const uint64_t seg = zeros_below(count);
+        total += seg;
+        return seg;
+    }
+};
+
+// P2(N) = sum over p in S(N) = p[a..b) of pi(N / p) - pi(p - 1), every
+// pi(N / p) from one pass of eratostenes' segmented sieve over (sqrt(N),
+// N / p_a]: pi(sqrt(N)) from the count index, plus the primes from sqrt(N)
+// up to each N / p, read at its checkpoint. The range is cut into chunks of
+// whole segments, several per thread, handed out in order; each starts
+// afresh (its base primes, up to N^(1/3), are few) and the chunks' totals
+// add up to each checkpoint's prefix afterwards. Only plan_sieve's wide tier
+// set: the narrow one is a speed-up for the low chunks of a full run.
+struct P2Pass {
+    u128 p2 = 0;              // mod 2^64 for a 64-bit N
+    uint64_t top = 0;         // N / p_a, the pass's last number
+    uint64_t base_primes = 0; // its crossing-off primes, up to sqrt(top)
+    uint64_t chunks = 0;
+    uint64_t segment_bytes = 0;
+};
+template <typename T>
+P2Pass p2_by_sieve(T n, uint64_t a, uint64_t b, const Counter& C, unsigned threads) {
+    P2Pass r;
+    if (b <= a) return r;
+    const uint64_t m = b - a, sq = C.limit, pi_sq = C.upto(sq);
+    r.top = div64(n, C.prime_at(a));
+    T sum_at = 0; // over the checkpoints, the primes in (sqrt(N), v_j]
+    if (r.top > sq) {
+        const Presieve presieve = build_presieve(PRESIEVE_GROUPS);
+        const uint64_t base_limit = isqrt(r.top);
+        const BasePrimes pb = sieve_base_primes(base_limit, presieve, threads);
+        r.base_primes = pb.count;
+        Options opt;
+        opt.limit = r.top;
+        opt.start = sq + 1;
+        opt.threads = threads;
+        SievePlan P = plan_sieve(opt, pb, base_limit);
+        const TierSet& t = P.wide;
+        const uint64_t W = t.width, k_first = wheel_count_upto(sq) / 64 * 64, k_end = wheel_count_upto(r.top);
+        r.segment_bytes = W / 8;
+        const uint64_t want = uint64_t{threads} * 8;
+        uint64_t per = (k_end - k_first + want - 1) / want;
+        per = std::max<uint64_t>(1, (per + W - 1) / W) * W;
+        std::vector<ChunkRange> chunks;
+        for (uint64_t lo = k_first; lo < k_end; lo += per) chunks.push_back({lo, std::min(lo + per, k_end)});
+        r.chunks = chunks.size();
+        const unsigned workers = static_cast<unsigned>(std::min<uint64_t>(threads, chunks.size()));
+        P.finish_threads(workers);
+        // Chunk c holds the checkpoints with kc in (low, high]; those at or
+        // below k_first have no prime past sqrt(N) below them. kc <= low
+        // means v_j < wheel_number(low), p[b - 1 - j] > N / wheel_number(low).
+        std::vector<size_t> j_begin(chunks.size() + 1);
+        for (size_t c = 0; c < chunks.size(); ++c)
+            j_begin[c] = static_cast<size_t>(b - std::max(a, C.upto(div_cap(n, wheel_number(chunks[c].low), sq))));
+        j_begin[chunks.size()] = m;
+        std::vector<uint64_t> chunk_total(chunks.size(), 0);
+        std::vector<T> chunk_sum(chunks.size(), 0);
+        std::atomic<size_t> next{0};
+        std::vector<std::exception_ptr> errors(workers);
+        auto work = [&](unsigned w) {
+            try {
+                SegmentSieve sieve(W, base_limit, presieve, P.cfg.sub_block_bytes, !t.sparse.empty(),
+                                   t.medium.size() >= P.cfg.medium_nta_min_primes, P.cfg.huge_arenas);
+                sieve.set_skip_below_k(P.cfg.skip_below_k);
+                for (size_t c; (c = next.fetch_add(1, std::memory_order_relaxed)) < chunks.size();) {
+                    const ChunkRange& ch = chunks[c];
+                    sieve.begin_chunk();
+                    sieve.set_range_end(wheel_number(ch.high - 1));
+                    CheckpointSink<T> sink{n, b, j_begin[c], j_begin[c + 1], PrimeWalk{&C}};
+                    sink.start();
+                    uint64_t count = 0;
+                    for (uint64_t lo = ch.low; lo < ch.high; lo += W)
+                        sieve.sieve_and_emit(lo, std::min(lo + W, ch.high), t.small, t.med64, t.medium, t.sparse, sink,
+                                             count);
+                    chunk_total[c] = count;
+                    chunk_sum[c] = sink.sum;
+                }
+            } catch (...) {
+                errors[w] = std::current_exception();
+            }
+        };
+        if (workers == 1) {
+            work(0);
+        } else {
+            std::vector<std::thread> pool;
+            for (unsigned w = 0; w < workers; ++w) pool.emplace_back(work, w);
+            for (auto& th : pool) th.join();
+        }
+        for (auto& e : errors)
+            if (e) std::rethrow_exception(e);
+        uint64_t before = 0; // primes past sqrt(N) in the chunks before c
+        for (size_t c = 0; c < chunks.size(); ++c) {
+            sum_at += chunk_sum[c] + T(before) * (j_begin[c + 1] - j_begin[c]);
+            before += chunk_total[c];
+        }
+    }
+    // The wheel's primes (2, 3, 5) are not in the bitmap: below N = 25
+    // some lie past sqrt(N).
+    if (sq < WHEEL_PRIMES.back())
+        for (uint64_t j = 0; j < m; ++j)
+            for (uint64_t q : WHEEL_PRIMES) sum_at += q > sq && q <= n / C.prime_at(b - 1 - j);
+    // sum of pi(N / p) - pi(p - 1): pi(p_i - 1) = i for i in [a, b).
+    r.p2 = T(m) * pi_sq + sum_at - T(a + b - 1) * m / 2;
+    return r;
+}
+
+// ---- streaming pi(v): the base primes by segments, no sqrt(N) table ----
+//
+// pi(v) at a set of query points, from one forward pass of eratostenes'
+// segmented sieve over [1, V] (V the largest query): only a segment and the
+// base primes up to sqrt(V) stay resident, never the whole sqrt(N) count
+// index. This is the tableless path (see the top): the memory drops from
+// sqrt(N) to the base primes up to sqrt(V) plus one segment, at the cost of
+// re-sieving. The result matches Counter::upto exactly.
+//
+// A sink for SegmentSieve::sieve_and_emit: a clear bit is a prime (the segment
+// marks composites), so out[j] = the coprime primes below the wheel index
+// qk[j] (one past the j-th query), the queries ascending. The caller adds the
+// wheel's own primes (2, 3, 5), as Counter::upto does.
+struct PiSink {
+    const uint64_t* qk = nullptr; // ascending: wheel_count_upto(v_j)
+    uint64_t* out = nullptr;      // out[j] = coprime primes below qk[j]
+    size_t next = 0, end = 0;
+    uint64_t total = 0;           // coprime primes in the segments before this one
+    uint64_t write_segment(const uint64_t* words, uint64_t k_low, uint64_t count) {
+        uint64_t w = 0, primes = 0; // primes in words [0, w) of this segment
+        auto zeros_below = [&](uint64_t bits) { // primes among the segment's first `bits` bits
+            for (; w < bits / 64; ++w) primes += 64 - static_cast<uint64_t>(__builtin_popcountll(words[w]));
+            const uint64_t r = bits & 63;
+            return primes + (r ? static_cast<uint64_t>(__builtin_popcountll(~words[w] & ((uint64_t{1} << r) - 1))) : 0);
+        };
+        for (; next < end && qk[next] <= k_low + count; ++next)
+            out[next] = total + zeros_below(qk[next] - k_low);
+        total += zeros_below(count);
+        return 0; // the running prime_count is unused here
+    }
+};
+
+// pi(qs[j]) for every j, qs ascending and each <= V. One segmented sweep.
+std::vector<uint64_t> segmented_pi(uint64_t V, const std::vector<uint64_t>& qs, unsigned threads) {
+    std::vector<uint64_t> pi(qs.size(), 0);
+    // Queries below the first wheel prime (7): just the wheel primes <= q.
+    size_t lo_q = 0;
+    for (; lo_q < qs.size() && qs[lo_q] < FIRST_WHEEL_PRIME; ++lo_q) {
+        uint64_t c = 0;
+        for (uint64_t q : WHEEL_PRIMES) c += q <= qs[lo_q];
+        pi[lo_q] = c;
+    }
+    if (lo_q == qs.size()) return pi;
+    // The rest, by one sweep: pi(v) = |WHEEL_PRIMES| + the coprime primes <= v.
+    const size_t nq = qs.size() - lo_q;
+    std::vector<uint64_t> qk(nq), cop(nq, 0);
+    for (size_t j = 0; j < nq; ++j) {
+        const uint64_t v = qs[lo_q + j];
+        qk[j] = v / WHEEL_MOD * WHEEL_SIZE + K30.v[v % WHEEL_MOD];
+    }
+    const Presieve presieve = build_presieve(PRESIEVE_GROUPS);
+    const uint64_t base_limit = isqrt(V);
+    const BasePrimes pb = sieve_base_primes(base_limit, presieve, threads);
+    Options opt;
+    opt.limit = V;
+    opt.start = 1;
+    opt.threads = threads;
+    SievePlan P = plan_sieve(opt, pb, base_limit);
+    P.finish_threads(1);
+    const TierSet& t = P.wide;
+    const uint64_t W = t.width, k_end = wheel_count_upto(V);
+    SegmentSieve sieve(W, base_limit, presieve, P.cfg.sub_block_bytes, !t.sparse.empty(),
+                       t.medium.size() >= P.cfg.medium_nta_min_primes, P.cfg.huge_arenas);
+    sieve.set_skip_below_k(P.cfg.skip_below_k);
+    sieve.begin_chunk();
+    sieve.set_range_end(wheel_number(k_end - 1));
+    PiSink sink{qk.data(), cop.data(), 0, nq, 0};
+    uint64_t count = 0;
+    for (uint64_t lo = 0; lo < k_end; lo += W)
+        sieve.sieve_and_emit(lo, std::min(lo + W, k_end), t.small, t.med64, t.medium, t.sparse, sink, count);
+    for (size_t j = 0; j < nq; ++j) pi[lo_q + j] = WHEEL_PRIMES.size() + cop[j];
+    return pi;
+}
+
+// ---- phi(N, a) by Lagarias-Miller-Odlyzko (see the top) ----
+
+struct LmoStats {
+    u128 phi = 0; // mod 2^64 for a 64-bit N
+    uint64_t y = 0;                            // the cut, N^(1/3)
+    uint64_t ordinary = 0, easy = 0, hard = 0; // leaves
+    uint64_t levels = 0;                       // hard levels: primes crossed off one at a time
+    uint64_t top_prime = 0;                    // the last of them
+    uint64_t top = 0;                          // the hard sieve covers [1, top)
+    uint64_t segments = 0, chunks = 0, seg_bytes = 0;
+    uint64_t hyp_levels = 0, hyp_primes = 0, hyp_events = 0; // D's hyperbola
+    double ordinary_s = 0, easy_s = 0, hard_s = 0;
+};
+
+// The hard sieve's segment is eratostenes' wheel bitmap: bit k is
+// wheel_number(k), the numbers coprime with 30, one byte per 30 numbers; set
+// while no prime crossed off so far divides it. Its first fill is the
+// pattern of 7, 11 and 13 (2, 3 and 5 are the wheel's), so a segment starts
+// at level 6 (TINY). ctr[k] counts the set bits of words [64 k, 64 k + 64),
+// kept up to date by the crossing off, so a count from the segment's start
+// reads whole blocks there and popcounts only the rest.
+constexpr uint64_t LMO_PATTERN_WORDS = 7 * 11 * 13; // 1001 turns of 30 in bytes, 8 periods in words
+#ifndef LMO_BLOCK_WORDS_SET
+#define LMO_BLOCK_WORDS_SET 64
+#endif
+#ifndef LMO_DIRECT_Q_SET
+#define LMO_DIRECT_Q_SET 512
+#endif
+constexpr uint64_t LMO_BLOCK_WORDS = LMO_BLOCK_WORDS_SET;
+constexpr uint64_t LMO_BLOCK_BYTES = LMO_BLOCK_WORDS * 8;
+// From this prime on, multiples are q / 8 bytes apart on average (64 at 512),
+// a handful per block: each one updates its block's counter directly, with
+// no inner loop per block (whose exit, nearly every block, mispredicts).
+// 512 measured best against 64..256 and 2048..8192 (i5-11400F, 1e16-1e18).
+constexpr uint64_t LMO_DIRECT_Q = LMO_DIRECT_Q_SET;
+// Set bits in words [a, b).
+inline uint64_t popcount_words(const uint64_t* w, uint64_t a, uint64_t b) {
+#if defined(__AVX512VPOPCNTDQ__) && defined(__AVX512F__) && !defined(NO_VPOPCNT)
+    __m512i acc = _mm512_setzero_si512();
+    for (; a + 8 <= b; a += 8) acc = _mm512_add_epi64(acc, _mm512_popcnt_epi64(_mm512_loadu_si512(w + a)));
+    if (a < b)
+        acc = _mm512_add_epi64(acc, _mm512_popcnt_epi64(_mm512_maskz_loadu_epi64(
+                                        static_cast<__mmask8>((1u << (b - a)) - 1), w + a)));
+    return static_cast<uint64_t>(_mm512_reduce_add_epi64(acc));
+#else
+    uint64_t s = 0;
+    for (; a < b; ++a) s += static_cast<uint64_t>(__builtin_popcountll(w[a]));
+    return s;
+#endif
+}
+
+// Gourdon's D: the hyperbola for the leaves below y (1) or none (0).
+#ifndef LMO_HYPERBOLA
+#define LMO_HYPERBOLA 1
+#endif
+
+// A level opens a new candidate tier once its prime is this many times the
+// last tier's threshold (4 beat 2 by 1-3% at 1e17-1e18).
+#ifndef LMO_TIER_STEP_SET
+#define LMO_TIER_STEP_SET 4
+#endif
+constexpr uint64_t LMO_TIER_STEP = LMO_TIER_STEP_SET;
+
+// Hard leaves are taken in batches of up to this many per level and segment.
+constexpr unsigned LEAF_BATCH = 64;
+
+// lm[n] = mu(n) lpf(n) for squarefree n in [2, y], 0 otherwise: a leaf's n
+// is valid at prime p when |lm[n]| > p. Built in blocks of n on `threads`
+// threads: in each block the primes up to sqrt(y) leave, per n, its smallest
+// one, the sign (-1)^(factors found) and their product; a product short of n
+// means one more prime factor past sqrt(y) (n itself if none was found).
+std::vector<int32_t> mu_lpf_table(uint64_t y, const Counter& C, unsigned threads) {
+    std::vector<int32_t> lm(y + 1, 0);
+    const uint64_t np = C.upto(isqrt(y));
+    constexpr uint64_t BLOCK = uint64_t{1} << 16;
+    const uint64_t nb = (y + 1 + BLOCK - 1) / BLOCK;
+    std::atomic<uint64_t> next{0};
+    auto work = [&]() {
+        std::vector<uint32_t> prod(BLOCK), lp(BLOCK);
+        std::vector<int8_t> sg(BLOCK);
+        for (uint64_t bk; (bk = next.fetch_add(1, std::memory_order_relaxed)) < nb;) {
+            const uint64_t lo = bk * BLOCK, hi = std::min(y + 1, lo + BLOCK), len = hi - lo;
+            std::fill_n(prod.begin(), len, 1u);
+            std::fill_n(lp.begin(), len, 0u);
+            std::fill_n(sg.begin(), len, int8_t{1});
+            for (uint64_t k = 0; k < np; ++k) {
+                const uint64_t q = C.p[k], q2 = q * q;
+                for (uint64_t m = (lo + q - 1) / q * q; m < hi; m += q) {
+                    const uint64_t i = m - lo;
+                    if (!lp[i]) lp[i] = static_cast<uint32_t>(q); // the smallest prime comes first
+                    sg[i] = static_cast<int8_t>(-sg[i]);
+                    prod[i] *= static_cast<uint32_t>(q);
+                }
+                for (uint64_t m = (lo + q2 - 1) / q2 * q2; m < hi; m += q2) sg[m - lo] = 0;
+            }
+            for (uint64_t n = std::max<uint64_t>(lo, 2); n < hi; ++n) {
+                const uint64_t i = n - lo;
+                int32_t sign = sg[i];
+                if (sign == 0) continue;
+                const uint64_t l = lp[i] ? lp[i] : n;
+                if (prod[i] != n) sign = -sign;
+                lm[n] = sign * static_cast<int32_t>(l);
+            }
+        }
+    };
+    const unsigned workers = static_cast<unsigned>(std::min<uint64_t>(std::max(1u, threads), nb));
+    std::vector<std::thread> pool;
+    for (unsigned w = 1; w < workers; ++w) pool.emplace_back(work);
+    work();
+    for (auto& th : pool) th.join();
+    return lm;
+}
+
+// Every special leaf of one level b = i - 1 (prime p = p_i): n in
+// (y / p, y], lpf(n) > p, mu(n) != 0; hard ones up to n <= N / p^3.
+// floor(n / p_j) without a division, for n < 2^60: m[j] = ceil(2^s / p_j)
+// with s = max(64, 60 + ceil(log2 p_j)), so that m[j] p_j - 2^s < p_j <=
+// 2^(s - 60) and floor(n m[j] / 2^s) = floor(n / p_j) for every n < 2^60
+// (Granlund and Montgomery's bound): one 64 x 64 -> 128 multiply, its high
+// half shifted by sh[j] = s - 64. A + C's reads are bound by the divider's
+// throughput (two threads share it on a core); the multiplier is ~10x wider.
+struct Recips {
+    std::vector<uint64_t> m;
+    std::vector<uint8_t> sh;
+    uint64_t size() const { return m.size(); }
+};
+constexpr uint64_t RECIP_BITS = 60;
+Recips make_recips(const Counter& C, uint64_t count, unsigned threads) {
+    Recips R;
+    R.m.resize(count);
+    R.sh.resize(count);
+    const unsigned workers = static_cast<unsigned>(std::min<uint64_t>(std::max(1u, threads), std::max<uint64_t>(1, count / 65536)));
+    auto work = [&](unsigned w) {
+        for (uint64_t j = count * w / workers; j < count * (w + 1) / workers; ++j) {
+            const uint64_t d = C.p[j], l = 64 - static_cast<uint64_t>(__builtin_clzll(d - 1));
+            const uint64_t sbits = std::max<uint64_t>(64, RECIP_BITS + l);
+            const unsigned __int128 one = static_cast<unsigned __int128>(1) << sbits;
+            R.m[j] = static_cast<uint64_t>(one / d + (one % d != 0));
+            R.sh[j] = static_cast<uint8_t>(sbits - 64);
+        }
+    };
+    std::vector<std::thread> pool;
+    for (unsigned w = 1; w < workers; ++w) pool.emplace_back(work, w);
+    work(0);
+    for (auto& th : pool) th.join();
+    return R;
+}
+
+// pi(X / p_j) summed over j in [lo, hi), four at a time (independent
+// quotients and reads); X < 2^60 and hi <= R.size() for the reciprocals.
+uint64_t sum_pi_quot(const Counter& C, const Recips& R, uint64_t X, uint64_t lo, uint64_t hi) {
+    uint64_t s = 0, j = lo;
+    if (X < (uint64_t{1} << RECIP_BITS) && hi <= R.size()) {
+        const uint64_t* const m = R.m.data();
+        const uint8_t* const sh = R.sh.data();
+        auto q = [&](uint64_t i) { return static_cast<uint64_t>((static_cast<unsigned __int128>(X) * m[i]) >> 64) >> sh[i]; };
+        for (; j + 4 <= hi; j += 4) s += C.upto(q(j)) + C.upto(q(j + 1)) + C.upto(q(j + 2)) + C.upto(q(j + 3));
+        for (; j < hi; ++j) s += C.upto(q(j));
+        return s;
+    }
+    const uint32_t* const p = C.p.data();
+    for (; j + 4 <= hi; j += 4)
+        s += C.upto(X / p[j]) + C.upto(X / p[j + 1]) + C.upto(X / p[j + 2]) + C.upto(X / p[j + 3]);
+    for (; j < hi; ++j) s += C.upto(X / p[j]);
+    return s;
+}
+
+template <typename T>
+struct HardLevel {
+    uint64_t p = 0;               // p_i
+    T np = 0;                     // N / p_i
+    uint64_t n_min = 0, n_max = 0; // hard leaves: n in [n_min, n_max]
+    uint64_t maxv = 0;            // the largest hard v of the level (0: none)
+    // Gourdon's D only: the leaves n in (G, U] by the hyperbola (hu > 0;
+    // see where phi_lmo sets them), G = X / U, H = isqrt(X), U the leaves'
+    // old n_max.
+    uint64_t hg = 0, hh = 0, hu = 0;
+    uint64_t pi_p = 0; // pi(p)
+};
+
+// d_from > 0: Gourdon's D only, the hard leaves of the levels from d_from
+// (>= 6) on; phi is then their sum. A 128-bit N comes only with d_from > 0.
+// Every leaf's v is below N / y < 2^64; a level's N / p may not be.
+template <typename T>
+LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const std::vector<int32_t>& lm, unsigned threads,
+                 uint64_t seg_bits, uint64_t d_from = 0) {
+    using HardLevel = ::HardLevel<T>;
+    LmoStats r;
+    const uint64_t c = TINY;
+    if (a <= c) {
+        r.phi = d_from ? 0 : tiny_at(C.tiny, N, a);
+        return r;
+    }
+    r.y = y; // p_a <= y < p_(a+1)
+    auto t0 = std::chrono::steady_clock::now();
+    auto lap = [&]() {
+        const auto t1 = std::chrono::steady_clock::now();
+        const double s = std::chrono::duration<double>(t1 - t0).count();
+        t0 = t1;
+        return s;
+    };
+
+    // Ordinary leaves: mu(n) phi(N / n, 6) for n = 1 and every valid n <= y
+    // whose primes are all past p_6 = 13.
+    T phi = 0;
+    if constexpr (!WIDE<T>) if (!d_from) {
+        phi = C.tiny(N, c);
+        r.ordinary = 1;
+        for (uint64_t n = 2; n <= y; ++n) {
+            const int32_t e = lm[n];
+            if (static_cast<uint64_t>(e < 0 ? -e : e) <= C.p[c - 1]) continue;
+            const uint64_t v = C.tiny(N / n, c);
+            phi += e > 0 ? v : -v;
+            ++r.ordinary;
+        }
+    }
+    r.ordinary_s = lap();
+
+    const uint64_t b_end = a - 1; // levels b in [c, a - 2]: i = b + 1 <= a - 1 < index of lpf(n)
+
+    // Easy special leaves, one level per task. Past p^2 > y every valid n is
+    // a prime (two factors above p would pass y).
+    if constexpr (!WIDE<T>) if (!d_from) {
+        std::atomic<uint64_t> next{c};
+        const unsigned workers = static_cast<unsigned>(std::min<uint64_t>(std::max(1u, threads), b_end > c ? b_end - c : 1));
+        std::vector<uint64_t> sums(workers, 0), counts(workers, 0);
+        auto work = [&](unsigned w) {
+            uint64_t sum = 0, count = 0;
+            // Clustered leaves of up to LANES levels at once: within one
+            // level each run waits for the previous one (two divisions and
+            // two pi lookups in a row), the runs of different levels don't,
+            // so stepping them in turn lets the core overlap the chains.
+            // Lane i: level lb, N / q = lq, next prime index lk, end le.
+            constexpr unsigned LANES = 4;
+            uint64_t lb[LANES], lq[LANES], lk[LANES], le[LANES];
+            unsigned nl = 0;
+            auto run_lanes = [&](unsigned keep) { // until at most `keep` lanes are left
+                while (nl > keep) {
+                    for (unsigned i = 0; i < nl; ++i) {
+                        const uint64_t k = lk[i], nq = lq[i];
+                        const uint64_t l = C.upto(nq / C.p[k]);
+                        // Every r up to N / (q p_l) shares pi(v) = l.
+                        const uint64_t k_end = std::min(le[i], C.upto(std::min(y, nq / C.p[l - 1])));
+                        sum += (k_end - k) * (l - lb[i] + 1);
+                        lk[i] = k_end;
+                    }
+                    for (unsigned i = 0; i < nl;) {
+                        if (lk[i] < le[i]) {
+                            ++i;
+                            continue;
+                        }
+                        --nl;
+                        lb[i] = lb[nl];
+                        lq[i] = lq[nl];
+                        lk[i] = lk[nl];
+                        le[i] = le[nl];
+                    }
+                }
+            };
+            for (uint64_t b; (b = next.fetch_add(1, std::memory_order_relaxed)) < b_end;) {
+                const uint64_t q = C.p[b], nq = N / q;
+                const uint64_t n_lo = std::max(y / q, nq / q / q) + 1; // N / q^3 (q^3 may pass 2^64)
+                if (n_lo > y) continue;
+                auto value = [&](uint64_t v) { return v < q ? 1 : C.upto(v) - b + 1; };
+                if (q * q > y) {
+                    // n = r, a prime: -mu(r) = +1. As r grows, v = N / (q r)
+                    // falls. Up to r <= sqrt(N / q), v >= r: each leaf reads
+                    // its own pi(v), and the reads are independent. Past it,
+                    // v < r: a run of consecutive r shares one pi(v)
+                    // (Deleglise-Rivat's clustered easy leaves), counted in
+                    // the lanes. Past r > N / q^2, v < q: every value is 1.
+                    const uint64_t k_lo = std::max(b + 1, C.upto(n_lo - 1));
+                    if (k_lo >= a) continue;
+                    const uint64_t k_one = std::clamp(C.upto(std::min(y, nq / q)), k_lo, a);
+                    const uint64_t k_cl = std::clamp(C.upto(std::min(y, isqrt(nq))), k_lo, k_one);
+                    for (uint64_t k = k_lo; k < k_cl; ++k) sum += C.upto(nq / C.p[k]) - b + 1;
+                    sum += a - k_one;
+                    count += a - k_lo;
+                    if (k_cl < k_one) {
+                        if (nl == LANES) run_lanes(LANES - 1);
+                        lb[nl] = b;
+                        lq[nl] = nq;
+                        lk[nl] = k_cl;
+                        le[nl] = k_one;
+                        ++nl;
+                    }
+                } else {
+                    for (uint64_t n = n_lo; n <= y; ++n) {
+                        const int32_t e = lm[n];
+                        if (static_cast<uint64_t>(e < 0 ? -e : e) <= q) continue;
+                        const uint64_t v = value(nq / n);
+                        sum += e > 0 ? -v : v;
+                        ++count;
+                    }
+                }
+            }
+            run_lanes(0);
+            sums[w] = sum;
+            counts[w] = count;
+        };
+        std::vector<std::thread> pool;
+        for (unsigned w = 1; w < workers; ++w) pool.emplace_back(work, w);
+        work(0);
+        for (auto& th : pool) th.join();
+        for (unsigned w = 0; w < workers; ++w) {
+            phi += sums[w];
+            r.easy += counts[w];
+        }
+    }
+    r.easy_s = lap();
+
+    // Hard special leaves: their levels, the last one with any, and how far
+    // each level's crossing off has to go (reach: the largest v of it or of
+    // any later level, which needs it crossed off).
+    std::vector<HardLevel> L;
+    for (uint64_t b = c; b < b_end; ++b) {
+        HardLevel h;
+        h.p = C.p[b];
+        h.np = N / h.p;
+        h.n_min = y / h.p + 1;
+        h.n_max = static_cast<uint64_t>(std::min<T>(y, h.np / h.p / h.p)); // N / p^3 (p^3 itself may pass 2^64)
+        if (b < d_from) h.n_max = 0;              // D: these levels' leaves are Phi0's
+        // D's hyperbola (primecount 9.0's D_hyperbola, by Chopper Lin): at
+        // level q, X = N / q, Phi(t) = phi(t, b) counts the n <= t with lpf(n)
+        // >= q (a(n) = 1) and M(t) sums c(n) = mu(n) [lpf(n) > q]; the leaves
+        // n in (G, U] add up to -S with, by Dirichlet's hyperbola at H =
+        // isqrt(X) and G = X / U,
+        //   S = sum_{G<n<=H} (a(n) + c(n)) Phi(X/n) - a(n) E(X/n)
+        //       + Phi(G) M(U) - M(H) Phi(H),   E = Phi - M.
+        // For q^2 <= t < q^3 the n <= t past q are primes and products of
+        // two, so E(t) = 2 pi(t) + pi(t/q) + pi(isqrt t) - 4 pi(q) + 2 comes
+        // from the count index, and a + c = 0 for the primes: their sieve
+        // reads cancel. Left for the sieve: Phi at G, H and U, and the
+        // composite n = r s (q <= r <= s, the events) with weight a + c,
+        // 1 if r = q or r = s, else 2. The leaves n <= G stay as they are.
+        if (d_from && LMO_HYPERBOLA && h.n_max >= h.n_min && fits64(h.np)) {
+            const uint64_t X = static_cast<uint64_t>(h.np), q = h.p, U = h.n_max, H = isqrt(X), G = X / U;
+            if (G >= q && H < U && q * q <= H && U < q * q * q) {
+                h.hg = G;
+                h.hh = H;
+                h.hu = U;
+                h.pi_p = b + 1;
+                h.n_max = G;
+            }
+        }
+        for (uint64_t n = h.n_min; n <= h.n_max; ++n) {
+            const int32_t e = lm[n];
+            if (static_cast<uint64_t>(e < 0 ? -e : e) > h.p) {
+                h.maxv = div64(h.np, n);
+                break;
+            }
+        }
+        if (h.hu) h.maxv = std::max(h.maxv, h.hu);
+        L.push_back(h);
+    }
+    while (!L.empty() && L.back().maxv == 0) L.pop_back();
+    const uint64_t nl = L.size();
+    if (nl > 0) {
+        std::vector<uint64_t> reach(nl);
+        for (uint64_t l = nl; l-- > 0;) reach[l] = std::max(L[l].maxv, l + 1 < nl ? reach[l + 1] : 0);
+        r.levels = nl;
+        r.top_prime = L.back().p;
+        r.top = reach[0] + 1;
+        const uint64_t S = seg_bits, W = S / 64, SB = S / 8; // bits, words, bytes (turns of 30) per segment
+        r.seg_bytes = SB;
+        const uint64_t nseg = std::max<uint64_t>(1, (wheel_count_upto(reach[0]) + S - 1) / S);
+        r.segments = nseg;
+        auto wheel_k = [](uint64_t v) { return v / WHEEL_MOD * WHEEL_SIZE + K30.v[v % WHEEL_MOD]; }; // numbers <= v
+
+        std::vector<uint64_t> pattern(LMO_PATTERN_WORDS);
+        for (uint64_t k = 0; k < LMO_PATTERN_WORDS * 64; ++k) {
+            const uint64_t x = wheel_number(k);
+            if (x % 7 && x % 11 && x % 13) pattern[k >> 6] |= uint64_t{1} << (k & 63);
+        }
+
+        // The leaves' candidates: every n <= y that can be a hard leaf's n at
+        // some level (squarefree, lpf past the first level's prime), in
+        // ascending order with lm[n]. Each level walks them down from a
+        // cursor, so the n that fail are never revisited. Most fail at the
+        // high levels (lpf(n) > p for a fraction ~ 1 / ln p of them), so
+        // the levels read tiers: tier t keeps the n with lpf past a
+        // threshold, the prime of the level that opened it, and a level
+        // opens a new one once its prime is LMO_TIER_STEP times the last.
+        struct Cand {
+            uint32_t n;
+            int32_t e; // lm[n]
+        };
+        std::vector<std::vector<Cand>> tiers(1);
+        for (uint64_t n = 2; n <= y; ++n) {
+            const int32_t e = lm[n];
+            if (static_cast<uint64_t>(e < 0 ? -e : e) > L[0].p) tiers[0].push_back({static_cast<uint32_t>(n), e});
+        }
+        std::vector<size_t> tier(nl);
+        for (uint64_t l = 0, th = L[0].p; l < nl; ++l) {
+            if (L[l].p >= LMO_TIER_STEP * th) {
+                th = L[l].p;
+                std::vector<Cand> t;
+                for (const Cand& x : tiers.back())
+                    if (static_cast<uint64_t>(x.e < 0 ? -x.e : x.e) > th) t.push_back(x);
+                tiers.push_back(std::move(t));
+            }
+            tier[l] = tiers.size() - 1;
+        }
+        std::vector<const Cand*> cands(nl); // per level: its tier's candidates
+        std::vector<uint64_t> cand_n(nl), cand_lo(nl); // how many; the first with n >= n_min
+        for (uint64_t l = 0; l < nl; ++l) {
+            const std::vector<Cand>& t = tiers[tier[l]];
+            cands[l] = t.data();
+            cand_n[l] = t.size();
+            cand_lo[l] = static_cast<uint64_t>(
+                std::lower_bound(t.begin(), t.end(), L[l].n_min, [](const Cand& x, uint64_t n) { return x.n < n; }) -
+                t.begin());
+        }
+
+        // A prime q's multiples on the wheel are m q with m coprime to 30:
+        // the m of wheel index s gives byte (s / 8) q + off[s % 8] and bit
+        // bit[s % 8] of it, from R_j q = 30 off_j + r_j (r_j coprime to 30).
+        struct WheelPrime {
+            uint32_t off[WHEEL_SIZE];
+            uint8_t bit[WHEEL_SIZE];
+        };
+        std::vector<WheelPrime> wp(nl);
+        for (uint64_t l = 0; l < nl; ++l) {
+            const uint64_t q = L[l].p;
+            for (uint64_t jj = 0; jj < WHEEL_SIZE; ++jj) {
+                const uint64_t x = WHEEL_R[jj] * q;
+                wp[l].off[jj] = static_cast<uint32_t>(x / WHEEL_MOD);
+                wp[l].bit[jj] = static_cast<uint8_t>(uint8_t{1} << (K30.v[x % WHEEL_MOD] - 1));
+            }
+        }
+        // The primes below 64 hit every word: crossed off a word at a time
+        // with a mask of their multiples, which repeats every q turns, so
+        // every q words: masks[l][ph] for a word whose first turn is ph mod q.
+        std::vector<std::vector<uint64_t>> masks(nl);
+        for (uint64_t l = 0; l < nl; ++l) {
+            const uint64_t q = L[l].p;
+            if (q >= 64) break;
+            masks[l].assign(q, 0);
+            for (uint64_t ph = 0; ph < q; ++ph)
+                for (uint64_t i = 0; i < 64; ++i)
+                    if (wheel_number(8 * ph + i) % q == 0) masks[l][ph] |= uint64_t{1} << i;
+        }
+
+        // Chunks of whole segments, handed out in order; each starts afresh
+        // and keeps, per level, the numbers left in it (acc) and the sum of
+        // the signs of its leaves (sgn), so that the levels' counts before it
+        // are added once at the end. The leaves crowd the smallest v (with 32
+        // equal chunks per thread, the first held 59% of them at 1e17 and set
+        // the pace alone), so a chunk spans at most 1/CHUNK_GROWTH of the
+        // segments before it: single segments at the start, then a few
+        // percent more per chunk, up to an even share of 32 per thread.
+        constexpr uint64_t CHUNK_GROWTH = 16;
+        const uint64_t per = uint64_t{std::max(1u, threads)} * 32, even = (nseg + per - 1) / per;
+        std::vector<uint64_t> bounds{0};
+        while (bounds.back() < nseg) {
+            const uint64_t at = bounds.back();
+            bounds.push_back(std::min(nseg, at + std::clamp<uint64_t>(at / CHUNK_GROWTH, 1, even)));
+        }
+        const uint64_t nchunks = bounds.size() - 1;
+        r.chunks = nchunks;
+        std::vector<T> chunk_sum(nchunks, 0);
+        std::vector<uint64_t> chunk_hard(nchunks, 0);
+        std::vector<uint64_t> acc(nchunks * nl, 0), sgn(nchunks * nl, 0);
+        // The hyperbola's levels: their primes' E(X / n), n in (G, H], from
+        // the count index alone, before the sieve.
+        auto E = [&](const HardLevel& h, uint64_t t) { // Phi(t) - M(t), q^2 <= t < q^3
+            return 2 * C.upto(t) + C.upto(t / h.p) + C.upto(isqrt(t)) - (4 * h.pi_p - 2);
+        };
+        struct HypQ {
+            uint64_t g = 0, h = 0, u = 0;                       // Phi(G), Phi(H), Phi(U), the chunks before
+            uint64_t kg = UINT64_MAX, kh = UINT64_MAX, ku = UINT64_MAX; // their chunks
+        };
+        std::vector<HypQ> hq(nl);
+        std::vector<uint64_t> chunk_ev(nchunks, 0);
+        {
+            std::vector<uint64_t> hl;
+            uint64_t h_top = 0;
+            for (uint64_t l = 0; l < nl; ++l)
+                if (L[l].hu) {
+                    hl.push_back(l);
+                    h_top = std::max(h_top, L[l].hh);
+                }
+            r.hyp_levels = hl.size();
+            if (!hl.empty()) {
+                const Recips R = make_recips(C, C.upto(h_top), threads);
+                std::atomic<size_t> nx{0};
+                const unsigned ew = std::max(1u, threads);
+                std::vector<T> es(ew, 0);
+                std::vector<uint64_t> en(ew, 0);
+                auto ework = [&](unsigned w) {
+                    for (size_t i; (i = nx.fetch_add(1, std::memory_order_relaxed)) < hl.size();) {
+                        const HardLevel& h = L[hl[i]];
+                        const uint64_t X = static_cast<uint64_t>(h.np), jg = C.upto(h.hg), jh = C.upto(h.hh);
+                        if (jh <= jg) continue;
+                        // 2 pi(X / n) + pi(X / (n q)) by the reciprocals; pi(isqrt(X / n))
+                        // by the r with r^2 <= X / n, i.e. n <= X / r^2.
+                        uint64_t t = 2 * sum_pi_quot(C, R, X, jg, jh) + sum_pi_quot(C, R, X / h.p, jg, jh);
+                        for (uint64_t j = 0;; ++j) {
+                            const uint64_t r2 = uint64_t{C.p[j]} * C.p[j], lim = X / r2;
+                            if (lim <= h.hg) break;
+                            t += C.upto(std::min(lim, h.hh)) - jg;
+                        }
+                        es[w] += term<T>(t - (4 * h.pi_p - 2) * (jh - jg));
+                        en[w] += jh - jg;
+                    }
+                };
+                std::vector<std::thread> ep;
+                for (unsigned w = 1; w < ew; ++w) ep.emplace_back(ework, w);
+                ework(0);
+                for (auto& th : ep) th.join();
+                for (unsigned w = 0; w < ew; ++w) {
+                    phi += es[w];
+                    r.hyp_primes += en[w];
+                }
+            }
+        }
+        std::atomic<uint64_t> next{0};
+        const unsigned workers = static_cast<unsigned>(std::min<uint64_t>(std::max(1u, threads), nchunks));
+        std::vector<std::exception_ptr> errors(workers);
+        auto work = [&](unsigned w) {
+            try {
+                std::vector<uint64_t> words(W);
+                uint8_t* const B = reinterpret_cast<uint8_t*>(words.data());
+                std::vector<uint64_t> cpre(W / LMO_BLOCK_WORDS + 1); // the block counters' prefix sums
+                std::vector<uint32_t> ctr(W / LMO_BLOCK_WORDS);
+                // Per prime: the byte of the turn of its next multiple's m,
+                // and that m's wheel position.
+                std::vector<uint64_t> turn_byte(nl);
+                std::vector<uint8_t> turn_pos(nl);
+                // Per level: candidates [cand_lo, cur) are still ahead (the
+                // next one is cur - 1, qualifying), next_v its v (UINT64_MAX:
+                // none left).
+                std::vector<uint64_t> cur(nl), next_v(nl);
+                auto settle = [&](uint64_t l, uint64_t pos) { // move down to a qualifying candidate
+                    const Cand* const cand = cands[l];
+                    const uint64_t q = L[l].p, lo_i = cand_lo[l];
+                    while (pos > lo_i) {
+                        const int32_t e = cand[pos - 1].e;
+                        if (static_cast<uint64_t>(e < 0 ? -e : e) > q) break;
+                        --pos;
+                    }
+                    cur[l] = pos;
+                    next_v[l] = pos > lo_i ? div64(L[l].np, cand[pos - 1].n) : UINT64_MAX;
+                };
+                for (uint64_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < nchunks;) {
+                    const uint64_t s_begin = bounds[k], s_end = bounds[k + 1];
+                    uint64_t* const A = &acc[k * nl];
+                    uint64_t* const G = &sgn[k * nl];
+                    T sum = 0;
+                    uint64_t hard = 0;
+                    // Levels past `last` have no leaf from here on.
+                    uint64_t last = nl - 1;
+                    const uint64_t lo0 = s_begin * SB * WHEEL_MOD;
+                    while (last > 0 && reach[last] < lo0) --last;
+                    for (uint64_t l = 0; l <= last; ++l) {
+                        const HardLevel& h = L[l];
+                        const uint64_t top_n = lo0 ? div_cap(h.np, lo0, h.n_max) : h.n_max; // v >= lo0
+                        settle(l, static_cast<uint64_t>(std::upper_bound(cands[l], cands[l] + cand_n[l], top_n,
+                                                                         [](uint64_t n, const Cand& x) { return n < x.n; }) -
+                                                        cands[l]));
+                    }
+                    for (uint64_t l = 0; l < last; ++l) {
+                        const uint64_t q = L[l].p;
+                        // m = the first number coprime to 30 with m q >= lo0.
+                        const uint64_t sidx = lo0 ? wheel_k((lo0 + q - 1) / q - 1) : 0;
+                        turn_byte[l] = (sidx / WHEEL_SIZE) * q;
+                        turn_pos[l] = static_cast<uint8_t>(sidx % WHEEL_SIZE);
+                    }
+                    for (uint64_t sg = s_begin; sg < s_end; ++sg) {
+                        const uint64_t k0 = sg * S, b0 = k0 / 8, lo = b0 * WHEEL_MOD, hi = lo + SB * WHEEL_MOD;
+                        while (last > 0 && reach[last] < lo) --last;
+                        uint64_t cnt = 0;
+                        for (uint64_t i = 0, pk = (k0 / 64) % LMO_PATTERN_WORDS; i < W; ++i) {
+                            words[i] = pattern[pk];
+                            if (++pk == LMO_PATTERN_WORDS) pk = 0;
+                        }
+                        for (uint64_t blk = 0; blk < W / LMO_BLOCK_WORDS; ++blk) {
+                            uint32_t c32 = 0;
+                            for (uint64_t i = blk * LMO_BLOCK_WORDS; i < (blk + 1) * LMO_BLOCK_WORDS; ++i)
+                                c32 += static_cast<uint32_t>(__builtin_popcountll(words[i]));
+                            ctr[blk] = c32;
+                            cnt += c32;
+                        }
+                        for (uint64_t l = 0; l <= last; ++l) {
+                            const HardLevel& h = L[l];
+                            uint64_t cw = 0, cacc = 0; // set bits in words [0, cw)
+                            // phi(v, b) minus the chunks before; v never below the last v asked.
+                            auto phi_at = [&](uint64_t v) __attribute__((always_inline)) {
+                                const uint64_t kv = wheel_k(v); // bits [k0, kv) are the numbers <= v here
+                                uint64_t inseg = 0;
+                                if (kv > k0) {
+                                    const uint64_t e_bit = kv - k0, tw = e_bit >> 6;
+                                    if (cw < tw) { // to the block's end, whole blocks, the rest
+                                        const uint64_t to =
+                                            std::min(tw, (cw + LMO_BLOCK_WORDS - 1) / LMO_BLOCK_WORDS * LMO_BLOCK_WORDS);
+                                        cacc += popcount_words(words.data(), cw, to);
+                                        for (cw = to; cw + LMO_BLOCK_WORDS <= tw; cw += LMO_BLOCK_WORDS)
+                                            cacc += ctr[cw / LMO_BLOCK_WORDS];
+                                        cacc += popcount_words(words.data(), cw, tw);
+                                        cw = tw;
+                                    }
+                                    inseg = cacc;
+                                    if (e_bit & 63)
+                                        inseg += static_cast<uint64_t>(
+                                            __builtin_popcountll(words[tw] & ((uint64_t{1} << (e_bit & 63)) - 1)));
+                                }
+                                return A[l] + inseg;
+                            };
+                            if (h.hu && h.hg < hi && h.hu >= lo) {
+                                // The hyperbola's v, ascending: G < H <= the events' < U.
+                                HypQ& z = hq[l];
+                                if (h.hg >= lo) {
+                                    z.g = phi_at(h.hg);
+                                    z.kg = k;
+                                }
+                                if (h.hh >= lo && h.hh < hi) {
+                                    z.h = phi_at(h.hh);
+                                    z.kh = k;
+                                }
+                                // Events: n = r s in (G, H] with q <= r <= s primes and v =
+                                // X / n in [lo, hi), weight 1 (r = q or r = s) or 2. They come
+                                // in no order of v, so each counts from the block counters'
+                                // prefix sums instead of the walk.
+                                const uint64_t X = static_cast<uint64_t>(h.np), q = h.p;
+                                const uint64_t nlo = std::max(h.hg, X / hi), nhi = lo ? std::min(h.hh, X / lo) : h.hh;
+                                if (nlo < nhi) {
+                                    for (uint64_t i = 0, c2 = 0; i <= W / LMO_BLOCK_WORDS; ++i) {
+                                        cpre[i] = c2; // v = hi - 1 reads cpre[W / LMO_BLOCK_WORDS]
+                                        if (i < W / LMO_BLOCK_WORDS) c2 += ctr[i];
+                                    }
+                                    uint64_t ws = 0, ne = 0;
+                                    for (uint64_t i = h.pi_p - 1;; ++i) {
+                                        const uint64_t rr = C.p[i];
+                                        if (rr * rr > nhi) break;
+                                        const uint64_t j_lo = std::max(i, C.upto(nlo / rr)), j_hi = C.upto(nhi / rr);
+                                        const uint64_t Xr = X / rr;
+                                        for (uint64_t j = j_lo; j < j_hi; ++j) {
+                                            const uint64_t w = (rr == q || j == i) ? 1 : 2;
+                                            const uint64_t t = Xr / C.p[j]; // X / (r s)
+                                            const uint64_t e_bit = wheel_k(t) - k0, tw = e_bit >> 6, bl = tw / LMO_BLOCK_WORDS;
+                                            uint64_t ph = A[l] + cpre[bl] + popcount_words(words.data(), bl * LMO_BLOCK_WORDS, tw);
+                                            if (e_bit & 63)
+                                                ph += static_cast<uint64_t>(
+                                                    __builtin_popcountll(words[tw] & ((uint64_t{1} << (e_bit & 63)) - 1)));
+                                            sum += term<T>(E(h, t) - w * ph);
+                                            ws += w;
+                                        }
+                                        ne += j_hi > j_lo ? j_hi - j_lo : 0;
+                                    }
+                                    G[l] -= ws;
+                                    chunk_ev[k] += ne;
+                                }
+                                if (h.hu < hi) {
+                                    z.u = phi_at(h.hu);
+                                    z.ku = k;
+                                }
+                            }
+                            if (next_v[l] < hi) {
+                                // Leaves with v in [lo, hi), v ascending: the candidates n >
+                                // N / (p hi), walked down in batches. The qualifying ones are
+                                // gathered without a branch, their v divided independently of
+                                // each other, then counted in order.
+                                uint64_t pos = cur[l];
+                                const Cand* const cand = cands[l];
+                                const uint64_t lo_i = cand_lo[l], q = h.p, n_lo = div_cap(h.np, hi, UINT64_MAX);
+                                const T np = h.np;
+                                uint64_t gs = 0;
+                                while (pos > lo_i && cand[pos - 1].n > n_lo) {
+                                    uint32_t bn[LEAF_BATCH];
+                                    int32_t be[LEAF_BATCH];
+                                    uint64_t bv[LEAF_BATCH];
+                                    unsigned nb = 0;
+                                    do {
+                                        const Cand& cd = cand[--pos];
+                                        bn[nb] = cd.n;
+                                        be[nb] = cd.e;
+                                        nb += static_cast<uint64_t>(cd.e < 0 ? -cd.e : cd.e) > q;
+                                    } while (nb < LEAF_BATCH && pos > lo_i && cand[pos - 1].n > n_lo);
+                                    for (unsigned i = 0; i < nb; ++i) bv[i] = div64(np, bn[i]);
+                                    for (unsigned i = 0; i < nb; ++i) {
+                                        const uint64_t ph = phi_at(bv[i]);
+                                        const uint64_t neg = be[i] > 0 ? ~uint64_t{0} : 0; // -mu(n) = -1
+                                        sum += term<T>((ph ^ neg) - neg);
+                                        gs += (1 ^ neg) - neg;
+                                    }
+                                    hard += nb;
+                                }
+                                G[l] += gs;
+                                settle(l, pos);
+                            }
+                            A[l] += cnt;
+                            if (l < last) { // cross off p_(b+1) for the next level
+                                const uint64_t q = h.p;
+                                uint64_t removed = 0;
+                                if (q < 64) {
+                                    const uint64_t* const M = masks[l].data();
+                                    const uint64_t step = 8 % q;
+                                    uint64_t ph = b0 % q;
+                                    for (uint64_t blk = 0; blk < W / LMO_BLOCK_WORDS; ++blk) {
+                                        uint64_t run = 0;
+                                        for (uint64_t i = blk * LMO_BLOCK_WORDS; i < (blk + 1) * LMO_BLOCK_WORDS; ++i) {
+                                            const uint64_t m = M[ph], old = words[i];
+                                            run += static_cast<uint64_t>(__builtin_popcountll(old & m));
+                                            words[i] = old & ~m;
+                                            ph += step;
+                                            ph = ph >= q ? ph - q : ph;
+                                        }
+                                        ctr[blk] -= static_cast<uint32_t>(run);
+                                        removed += run;
+                                    }
+                                } else if (q >= LMO_DIRECT_Q) {
+                                    const WheelPrime& P = wp[l];
+                                    const uint64_t end = b0 + SB;
+                                    uint64_t tb = turn_byte[l], jj = turn_pos[l];
+                                    uint64_t byte = tb + P.off[jj];
+                                    while (byte < end) {
+                                        uint8_t& bt = B[byte - b0];
+                                        const uint8_t mk = P.bit[jj];
+                                        const uint64_t hit = (bt & mk) != 0;
+                                        bt = static_cast<uint8_t>(bt & ~mk);
+                                        ctr[(byte - b0) / LMO_BLOCK_BYTES] -= static_cast<uint32_t>(hit);
+                                        removed += hit;
+                                        if (++jj == WHEEL_SIZE) {
+                                            jj = 0;
+                                            tb += q;
+                                        }
+                                        byte = tb + P.off[jj];
+                                    }
+                                    turn_byte[l] = tb;
+                                    turn_pos[l] = static_cast<uint8_t>(jj);
+                                } else {
+                                    // Multiple by multiple, block by block: the
+                                    // bits a block loses add up in a register
+                                    // and its counter is written once.
+                                    const WheelPrime& P = wp[l];
+                                    const uint64_t end = b0 + SB;
+                                    uint64_t tb = turn_byte[l], jj = turn_pos[l];
+                                    uint64_t byte = tb + P.off[jj];
+                                    while (byte < end) {
+                                        const uint64_t blk = (byte - b0) / LMO_BLOCK_BYTES;
+                                        const uint64_t bend = std::min(end, b0 + (blk + 1) * LMO_BLOCK_BYTES);
+                                        uint64_t run = 0;
+                                        do {
+                                            uint8_t& bt = B[byte - b0];
+                                            const uint8_t mk = P.bit[jj];
+                                            run += (bt & mk) != 0;
+                                            bt = static_cast<uint8_t>(bt & ~mk);
+                                            if (++jj == WHEEL_SIZE) {
+                                                jj = 0;
+                                                tb += q;
+                                            }
+                                            byte = tb + P.off[jj];
+                                        } while (byte < bend);
+                                        ctr[blk] -= static_cast<uint32_t>(run);
+                                        removed += run;
+                                    }
+                                    turn_byte[l] = tb;
+                                    turn_pos[l] = static_cast<uint8_t>(jj);
+                                }
+                                cnt -= removed;
+                            }
+                        }
+                    }
+                    chunk_sum[k] = sum;
+                    chunk_hard[k] = hard;
+                }
+            } catch (...) {
+                errors[w] = std::current_exception();
+            }
+        };
+        std::vector<std::thread> pool;
+        for (unsigned w = 1; w < workers; ++w) pool.emplace_back(work, w);
+        work(0);
+        for (auto& th : pool) th.join();
+        for (auto& e : errors)
+            if (e) std::rethrow_exception(e);
+        std::vector<uint64_t> before(nl, 0); // each level's numbers left in the chunks before k
+        for (uint64_t k = 0; k < nchunks; ++k) {
+            phi += chunk_sum[k];
+            r.hard += chunk_hard[k];
+            r.hyp_events += chunk_ev[k];
+            for (uint64_t l = 0; l < nl; ++l) {
+                if (L[l].hu) {
+                    HypQ& z = hq[l];
+                    if (z.kg == k) z.g += before[l];
+                    if (z.kh == k) z.h += before[l];
+                    if (z.ku == k) z.u += before[l];
+                }
+                phi += T(before[l]) * term<T>(sgn[k * nl + l]);
+                before[l] += acc[k * nl + l];
+            }
+        }
+        // - Phi(G) M(U) + M(H) Phi(H), M = Phi - E.
+        for (uint64_t l = 0; l < nl; ++l) {
+            const HardLevel& h = L[l];
+            if (!h.hu) continue;
+            const HypQ& z = hq[l];
+            if (z.kg == UINT64_MAX || z.kh == UINT64_MAX || z.ku == UINT64_MAX)
+                throw std::logic_error("count: a hyperbola query was missed");
+            phi += term<T>(z.h - E(h, h.hh)) * z.h - T(z.g) * term<T>(z.u - E(h, h.hu));
+        }
+    }
+    r.hard_s = lap();
+    r.phi = phi;
+    return r;
+}
+
+// Gourdon's algorithm (X. Gourdon, 2001) as primecount implements it, with
+// z = y: pi(N) = A - B + C + D + Phi0 + Sigma. y runs from N^(1/3) to sqrt(N)
+// like LMO's cut, but the special leaves split by their prime p:
+//   Phi0   LMO's ordinary leaves, at k = pi(N^(1/4)) (at most 8) primes;
+//   D      the hard leaves (v >= p^2, so p <= N^(1/4)): LMO's hard sieve,
+//          from level k on, the leaves below y by the hyperbola;
+//   C      the easy leaves of the p past (N/y)^(1/3) up to x* =
+//          max(N / y^2, N^(1/4)): pi(v) - b + 2, b = pi(p);
+//   A      past x* up to N^(1/3), only their pi(v), weighted 1 or 2;
+//   B      sum over y < p <= sqrt(N) of pi(N / p): the P2 sieve pass;
+//   Sigma  closed forms for the rest (the value-one leaves, the -b + 2).
+// The leaves of A and C read pi(v) for every v below sqrt(N), so they are
+// visited segment by segment of v, each segment's slice of the count index
+// staying in cache. Every term can be checked against
+// `primecount N -a ALPHA --Sigma` (--Phi0, --B, --AC, --D) at the same y.
+
+// phi(t, k) for k <= 8: the primorial table up to p_6 = 13, then 17 and 19.
+template <typename T>
+T phi_k(const Counter& C, T t, uint64_t k) {
+    if constexpr (WIDE<T>)
+        if (t <= UINT64_MAX) return phi_k<uint64_t>(C, static_cast<uint64_t>(t), k);
+    if (k <= TINY) return tiny_at(C.tiny, t, k);
+    if (k == 7) return tiny_at(C.tiny, t, TINY) - tiny_at(C.tiny, t / 17, TINY);
+    return phi_k(C, t, 7) - phi_k(C, t / 19, 7);
+}
+
+// y = alpha N^(1/3) with alpha = 1.1 (log10 N - 11)^2, at least 1 and at
+// most N^(1/6) (y <= sqrt(N)): the best alpha on the i5-11400F (12
+// threads) was ~5, 8, 15-20, 20-25, 30, 55 at 1e13..1e18, flat within a
+// few % around it. primecount's own default (20, 26, 33, 40, 51, 67 there)
+// suits its algorithm, whose B and D cost differently.
+double alpha_gourdon(u128 n) {
+    const double x = static_cast<double>(n), d = std::max(0.0, std::log10(std::max(x, 2.0)) - 11);
+    return std::clamp(1.1 * d * d, 1.0, std::max(1.0, std::pow(x, 1.0 / 6)));
+}
+
+struct GourdonTerms {
+    uint64_t k = 0, x_star = 0;
+    u128 sigma = 0, phi0 = 0; // mod 2^64 for a 64-bit N, as every sum here
+    double sigma_s = 0, phi0_s = 0;
+};
+
+// Sigma and Phi0 for y in (N^(1/3), sqrt(N)]; lm = mu_lpf_table(y).
+template <typename T>
+GourdonTerms gourdon_terms(T N, uint64_t y, const Counter& C, const std::vector<int32_t>& lm, unsigned threads) {
+    GourdonTerms g;
+    const uint64_t x13 = icbrt(N), x14 = isqrt(isqrt(N)), sqrtx = isqrt(N), ny = div64(N, y);
+    const uint64_t a = C.upto(y), pi_sqrtx = C.upto(sqrtx);
+    g.k = std::min<uint64_t>(C.upto(x14), 8);
+    g.x_star = std::clamp<uint64_t>(std::max(ny / y, x14), 1, y);
+    auto t0 = std::chrono::steady_clock::now();
+
+    // Sigma0..Sigma6, exact in 128 bits (some parts go negative).
+    {
+        using I = __int128;
+        const I A = a, B = C.upto(x13), Cc = C.upto(isqrt(ny)), D = C.upto(g.x_star), P = pi_sqrtx;
+        I s = A - 1 + P * (P - 1) / 2 - A * (A - 1) / 2;                          // Sigma0
+        s += (A - B) * (A - B - 1) / 2;                                             // Sigma1
+        s += A * (B - Cc - Cc * (Cc - 3) / 2 + D * (D - 3) / 2);                    // Sigma2
+        s += B * (B - 1) * (2 * B - 1) / 6 - B - D * (D - 1) * (2 * D - 1) / 6 + D; // Sigma3
+        // Sigma4: a * pi(N / (p y)), x* < p <= sqrt(N / y); Sigma5: pi(N / p^2),
+        // sqrt(N / y) < p <= N^(1/3); Sigma6: -pi(sqrt(N / p))^2, x* < p <= N^(1/3).
+        const uint64_t sqrt_xy = isqrt(ny);
+        I s4 = 0, s5 = 0, s6 = 0;
+        for (uint64_t i = C.upto(g.x_star); i < C.n && C.p[i] <= x13; ++i) {
+            const uint64_t p = C.p[i];
+            if (p <= sqrt_xy)
+                s4 += C.upto(div64(N, p * y));
+            else
+                s5 += C.upto(div64(N, p * p));
+            const I u = C.upto(isqrt(div64(N, p)));
+            s6 += u * u;
+        }
+        s += A * s4 + s5 - s6;
+        g.sigma = static_cast<T>(s);
+    }
+    g.sigma_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    // Phi0: mu(n) phi(N / n, k) over squarefree n <= y whose primes are all
+    // past p_k, n = 1 included (LMO's ordinary leaves, at k).
+    t0 = std::chrono::steady_clock::now();
+    {
+        const uint64_t pk = g.k ? C.p[g.k - 1] : 1, K = g.k;
+        const uint64_t blocks = std::max<uint64_t>(1, std::min<uint64_t>(y / 4096, uint64_t{threads} * 16));
+        std::atomic<uint64_t> next{0};
+        const unsigned workers = static_cast<unsigned>(std::min<uint64_t>(std::max(1u, threads), blocks));
+        std::vector<T> sums(workers, 0);
+        const uint64_t nhi = static_cast<uint64_t>(u128{N} >> 64); // n <= nhi: N / n past 2^64
+        auto work = [&](unsigned w) {
+            T s = 0;
+            for (uint64_t bk; (bk = next.fetch_add(1, std::memory_order_relaxed)) < blocks;) {
+                const uint64_t from = std::max<uint64_t>(2, (y + 1) * bk / blocks), to = (y + 1) * (bk + 1) / blocks;
+                for (uint64_t n = from; n < to; ++n) {
+                    const int32_t e = lm[n];
+                    if (static_cast<uint64_t>(e < 0 ? -e : e) <= pk) continue;
+                    T v;
+                    if constexpr (WIDE<T>)
+                        v = n > nhi ? T(phi_k(C, div64(N, n), K)) : phi_k(C, N / n, K);
+                    else
+                        v = phi_k(C, N / n, K);
+                    s += e > 0 ? v : -v;
+                }
+            }
+            sums[w] = s;
+        };
+        std::vector<std::thread> pool;
+        for (unsigned w = 1; w < workers; ++w) pool.emplace_back(work, w);
+        work(0);
+        for (auto& th : pool) th.join();
+        T s = phi_k(C, N, K);
+        for (const T& v : sums) s += v;
+        g.phi0 = s;
+    }
+    g.phi0_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return g;
+}
+
+
+// The A + C segment size, in count-index words (240 numbers each).
+#ifndef AC_SEG_WORDS_SET
+#define AC_SEG_WORDS_SET 512
+#endif
+constexpr uint64_t AC_SEG_WORDS = AC_SEG_WORDS_SET;
+
+struct AcStats {
+    uint64_t c_primes = 0, a_primes = 0;
+    uint64_t leaves = 0;     // pi(v) reads in the segments
+    uint64_t c1_leaves = 0;  // C's leaves p q r, read from the whole index
+    uint64_t segments = 0;
+};
+
+// A + C. For a prime p = p_b of C, X = N / p, its leaves with a prime m = q
+// are q in (lo, hi], lo = max(p, N / p^3) (v < p^2), hi = y: the sparse ones
+// q <= c0 = max(lo, sqrt(X)) each read pi(X / q); the clustered ones q > c0
+// (X / q < q, many q per v) are counted from the other side, by the primes
+// r <= X / q:
+//   sum over q in (c0, hi] of pi(X / q) = pi(X / hi) (pi(hi) - pi(c0))
+//     + sum over r in (X / hi, X / (c0 + 1)] of (pi(X / r) - pi(c0)),
+// so each p reads pi(X / p_j) for j in two ranges of primes (where they
+// overlap, once with weight 2). Below sqrt(y) a leaf's m can also be q r,
+// p < q < r: those v < p^2 <= y are read from the index directly.
+template <typename T>
+T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, unsigned threads, AcStats& st) {
+    struct Range {
+        uint64_t lo, hi, w; // pi(X / p_j), j in [lo, hi), times w
+    };
+    struct Prime {
+        uint64_t X = 0;
+        uint64_t vmin = UINT64_MAX, vmax = 0; // its leaves' v
+        Range r[3];
+        unsigned nr = 0;
+        void add(uint64_t lo, uint64_t hi, uint64_t w) {
+            if (lo < hi) r[nr++] = {lo, hi, w};
+        }
+    };
+    const uint64_t sqrtx = isqrt(N), x13 = icbrt(N);
+    const uint64_t pi_xs = C.upto(x_star), pi_x13 = C.upto(x13), pi_sqrty = C.upto(isqrt(y));
+    const uint64_t i_c = std::max(k, C.upto(icbrt(div64(N, y)))); // C: p_(i+1), i in [i_c, pi(x*))
+    T fixed = 0;                                                  // the terms without a pi(v) read
+    std::vector<Prime> P;
+    for (uint64_t i = i_c; i < pi_xs; ++i) {
+        const uint64_t p = C.p[i], b = i + 1, X = div64(N, p);
+        const uint64_t lo = std::max(p, X / p / p), hi = std::min(y, X / p);
+        Prime e;
+        e.X = X;
+        if (lo < hi) {
+            const uint64_t c0 = std::clamp(isqrt(X), lo, hi);
+            const uint64_t j_lo = C.upto(lo), j_hi = C.upto(hi), j_c0 = C.upto(c0);
+            const uint64_t r_lo = C.upto(X / hi), r_hi = std::max(r_lo, C.upto(X / (c0 + 1)));
+            fixed += (T(2) - b) * (j_hi - j_lo) + T(r_lo) * (j_hi - j_c0) - T(j_c0) * (r_hi - r_lo);
+            // The sparse range [j_lo, j_c0) and the reflected [r_lo, r_hi).
+            const uint64_t a0 = std::min(j_lo, r_lo), a1 = std::max(j_lo, r_lo);
+            const uint64_t z0 = std::min(j_c0, r_hi), z1 = std::max(j_c0, r_hi);
+            if (a1 < z0) { // overlapping
+                e.add(a0, a1, 1);
+                e.add(a1, z0, 2);
+                e.add(z0, z1, 1);
+            } else {
+                e.add(j_lo, j_c0, 1);
+                e.add(r_lo, r_hi, 1);
+            }
+        }
+        P.push_back(e);
+    }
+    const uint64_t nc = P.size();
+    st.c_primes = nc;
+    // A: p in (x*, N^(1/3)], q in (p, sqrt(X)], weight 1 up to q <= X / y, then 2.
+    for (uint64_t i = pi_xs; i < pi_x13; ++i) {
+        const uint64_t p = C.p[i], X = div64(N, p), s = isqrt(X);
+        Prime e;
+        e.X = X;
+        const uint64_t j2 = std::max(i + 1, C.upto(s)), j1 = std::clamp(C.upto(std::min(X / y, s)), i + 1, j2);
+        e.add(i + 1, j1, 1);
+        e.add(j1, j2, 2);
+        P.push_back(e);
+    }
+    st.a_primes = P.size() - nc;
+    for (Prime& e : P)
+        for (unsigned t = 0; t < e.nr; ++t) {
+            e.vmax = std::max(e.vmax, e.X / C.p[e.r[t].lo]);
+            e.vmin = std::min(e.vmin, e.X / C.p[e.r[t].hi - 1]);
+        }
+
+    // Reciprocals for every p_j a read divides by (the C1 leaves p q r
+    // divide by smaller r, up to y / q).
+    uint64_t jmax = C.upto(std::min(y, y / C.p[std::min(i_c + 1, C.n - 1)]));
+    for (const Prime& e : P)
+        for (unsigned t = 0; t < e.nr; ++t) jmax = std::max(jmax, e.r[t].hi);
+    const Recips R = make_recips(C, jmax, threads);
+    const uint64_t SEG = AC_SEG_WORDS * 64 / WHEEL_SIZE * WHEEL_MOD, end = sqrtx + 1;
+    const uint64_t nseg = (end + SEG - 1) / SEG;
+    st.segments = nseg;
+    const uint64_t i_c1 = std::min(pi_xs, pi_sqrty); // C's leaves p q r: i in [i_c, i_c1)
+    const uint64_t n1 = i_c1 > i_c ? i_c1 - i_c : 0, tasks = n1 + nseg; // the p q r first: the longest
+    std::atomic<uint64_t> next{0};
+    const unsigned workers = static_cast<unsigned>(std::min<uint64_t>(std::max(1u, threads), std::max<uint64_t>(1, tasks)));
+    std::vector<T> sums(workers, 0);
+    std::vector<uint64_t> reads(workers, 0), reads3(workers, 0);
+    auto work = [&](unsigned w) {
+        T sum = 0;
+        uint64_t nr = 0, nr3 = 0;
+        for (uint64_t t; (t = next.fetch_add(1, std::memory_order_relaxed)) < tasks;) {
+            if (t < n1) { // C's leaves p q r of one p: -(pi(v) - b + 2)
+                const uint64_t i = i_c + t, p = C.p[i], b = i + 1, X = div64(N, p), m_min = X / p / p;
+                uint64_t s = 0, cnt = 0;
+                for (uint64_t jq = i + 1; C.p[jq] * uint64_t{C.p[jq + 1]} <= y; ++jq) {
+                    const uint64_t q = C.p[jq];
+                    const uint64_t lo = C.upto(std::max(q, m_min / q)), hi = C.upto(y / q);
+                    if (lo >= hi) continue;
+                    s += sum_pi_quot(C, R, X / q, lo, hi);
+                    cnt += hi - lo;
+                }
+                sum -= T(s) + (T(2) - b) * cnt;
+                nr3 += cnt;
+                continue;
+            }
+            const uint64_t low = (t - n1) * SEG, high = std::min(end, low + SEG);
+            auto visit = [&](const Prime& e) {
+                if (e.vmax < low || e.vmin >= high) return;
+                const uint64_t X = e.X;
+                const uint64_t j0 = C.upto(std::min(X / high, C.limit));       // v < high: p_j > X / high
+                const uint64_t j1 = low ? C.upto(std::min(X / low, C.limit)) : C.n; // v >= low: p_j <= X / low
+                for (unsigned r = 0; r < e.nr; ++r) {
+                    const uint64_t lo = std::max(e.r[r].lo, j0), hi = std::min(e.r[r].hi, j1);
+                    if (lo >= hi) continue;
+                    sum += T(e.r[r].w) * sum_pi_quot(C, R, X, lo, hi);
+                    nr += hi - lo;
+                }
+            };
+            for (uint64_t i = 0; i < nc; ++i) visit(P[i]);
+            // A's p with a leaf here: sqrt(N / p) < high and N / p^2 > low.
+            const uint64_t ia = std::max(pi_xs, C.upto(std::min(div64(N, high) / high, x13)));
+            const uint64_t ib = low ? std::min(pi_x13, C.upto(std::min(isqrt(div64(N, low)), x13))) : pi_x13;
+            for (uint64_t i = ia; i < ib; ++i) visit(P[nc + i - pi_xs]);
+        }
+        sums[w] = sum;
+        reads[w] = nr;
+        reads3[w] = nr3;
+    };
+    std::vector<std::thread> pool;
+    for (unsigned w = 1; w < workers; ++w) pool.emplace_back(work, w);
+    work(0);
+    for (auto& th : pool) th.join();
+    T ac = fixed;
+    for (unsigned w = 0; w < workers; ++w) {
+        ac += sums[w];
+        st.leaves += reads[w];
+        st.c1_leaves += reads3[w];
+    }
+    return ac;
+}
+
+struct GourdonRun {
+    GourdonTerms g;
+    AcStats ac_st;
+    LmoStats lmo; // D: its hard sieve
+    P2Pass pass;  // B
+    uint64_t a = 0;
+    u128 ac = 0, b = 0, d = 0, pi = 0; // mod 2^64 for a 64-bit N
+    bool wide = false;                 // N's arithmetic on 128 bits
+    double lm_s = 0, ac_s = 0, d_s = 0, b_s = 0;
+};
+
+template <typename T>
+GourdonRun pi_gourdon(T N, uint64_t y, const Counter& C, unsigned threads, uint64_t seg_bits) {
+    GourdonRun R;
+    R.wide = WIDE<T>;
+    auto t0 = std::chrono::steady_clock::now();
+    auto lap = [&]() {
+        const auto t1 = std::chrono::steady_clock::now();
+        const double s = std::chrono::duration<double>(t1 - t0).count();
+        t0 = t1;
+        return s;
+    };
+    const uint64_t a = C.upto(y), pi_sqrtx = C.upto(isqrt(N));
+    R.a = a;
+    const std::vector<int32_t> lm = mu_lpf_table(y, C, threads);
+    R.lm_s = lap();
+    R.g = gourdon_terms(N, y, C, lm, threads);
+    lap();
+    const T ac = gourdon_ac(N, y, R.g.k, R.g.x_star, C, threads, R.ac_st);
+    R.ac_s = lap();
+    R.lmo = phi_lmo(N, a, y, C, lm, threads, seg_bits, std::max<uint64_t>(R.g.k, TINY));
+    const T d = static_cast<T>(R.lmo.phi);
+    R.d_s = lap();
+    // B = sum over y < p <= sqrt(N) of pi(N / p) = P2 + the pi(p - 1) it
+    // subtracts: pi(p_i - 1) = i for i in [a, pi(sqrt N)).
+    R.pass = p2_by_sieve(N, a, pi_sqrtx, C, threads);
+    const T b = static_cast<T>(R.pass.p2) + T(a + pi_sqrtx - 1) * (pi_sqrtx - a) / 2;
+    R.b_s = lap();
+    R.ac = ac;
+    R.b = b;
+    R.d = d;
+    R.pi = ac - b + d + static_cast<T>(R.g.phi0) + static_cast<T>(R.g.sigma);
+    return R;
+}
+
+// pi(N)'s parts, for the breakdown.
+struct Parts {
+    uint64_t t = 0;  // |T(N)|
+    uint64_t s = 0;  // |S(N)|
+    uint64_t m = 0;  // M(N)
+    uint64_t p2 = 0; // P2(N)
+    uint64_t pi = 0;
+};
+
+// pi(N) on `threads` threads. The work is one list of tasks, handed out
+// largest first: the subtrees of phi(N, |T(N)|) below `cut` (the nodes above
+// it are added here) and, for each p in S(N), its pi(N / p), solved by
+// pi_rec on one thread.
+struct Result {
+    Parts parts;
+    Stats stats;
+    uint64_t tasks = 0;
+    double tasks_s = 0; // the task list (phi of N, and with --p2-rec every pi(N / p))
+    P2Pass pass;        // without --p2-rec
+    double pass_s = 0;
+    LmoStats lmo;       // phi(N, a) by LMO (--lmo)
+    bool by_lmo = false;
+};
+Result pi_parallel(uint64_t n, uint64_t y, const Counter& C, unsigned threads, bool p2_rec, bool lmo,
+                   uint64_t seg_bits) {
+    Result r;
+    if (n <= C.limit) {
+        r.parts.pi = C.upto(n);
+        return r;
+    }
+    const uint64_t a = C.upto(y); // T(N) = p[0..a), the primes up to y
+    const uint64_t b = C.upto(isqrt(n));
+    const uint32_t* p = C.p.data();
+
+    struct Task {
+        uint64_t x;   // also its size: the larger, the longer it takes
+        uint64_t i;   // phi: --groups' next prime index, or Legendre's b; pi(N / p): p's index
+        int32_t kind; // +1 / -1: a phi subtree with that sign; 0: pi(N / p)
+    };
+    std::vector<Task> tasks;
+    uint64_t phi_top = 0; // the nodes above the cut, mod 2^64
+    auto add = [&](uint64_t v, int32_t sign) { phi_top += sign > 0 ? v : -v; };
+    const uint64_t cut = threads <= 1 ? n : std::max<uint64_t>(1, n / (16 * uint64_t{threads}));
+    // The same walks as Counter::g and Counter::phi, down to the cut.
+    auto expand_groups = [&](auto& self, uint64_t x, uint64_t i, int32_t sign) -> void {
+        if (x < cut || threads <= 1) {
+            tasks.push_back({x, i, sign});
+            return;
+        }
+        add(x, sign);
+        ++r.stats.nodes_n;
+        for (uint64_t j = i; j < a && p[j] <= x; ++j) self(self, x / p[j], j + 1, -sign);
+    };
+    auto expand_legendre = [&](auto& self, uint64_t x, uint64_t bb, int32_t sign) -> void {
+        if (x < cut || threads <= 1) {
+            tasks.push_back({x, bb, sign});
+            return;
+        }
+        ++r.stats.nodes_n;
+        uint64_t v;
+        if (C.shortcut(x, bb, v)) {
+            add(v, sign);
+            return;
+        }
+        add(C.tiny(x, TINY), sign);
+        for (uint64_t i = TINY + 1; i <= bb; ++i) {
+            const uint64_t q = p[i - 1], y = x / q;
+            if (y < q) {
+                add(C.tail_ones(x, i, bb), -sign);
+                break;
+            }
+            self(self, y, i - 1, -sign);
+        }
+    };
+    if (lmo) {
+        const auto t_lm = std::chrono::steady_clock::now();
+        const std::vector<int32_t> lm = mu_lpf_table(y, C, threads);
+        const double lm_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_lm).count();
+        r.lmo = phi_lmo(n, a, y, C, lm, threads, seg_bits);
+        r.lmo.ordinary_s += lm_s;
+        r.by_lmo = true;
+        phi_top = static_cast<uint64_t>(r.lmo.phi);
+    } else if (C.groups) {
+        expand_groups(expand_groups, n, 0, +1);
+    } else {
+        expand_legendre(expand_legendre, n, a, +1);
+    }
+    if (p2_rec)
+        for (uint64_t k = a; k < b; ++k) tasks.push_back({n / p[k], k, 0});
+    std::sort(tasks.begin(), tasks.end(), [](const Task& u, const Task& v) { return u.x > v.x; });
+    r.tasks = tasks.size();
+
+    const unsigned workers = static_cast<unsigned>(std::min<uint64_t>(std::max(1u, threads), std::max<size_t>(1, tasks.size())));
+    std::atomic<size_t> next{0};
+    struct Out {
+        uint64_t phi = 0, p2 = 0;
+        Stats st;
+    };
+    std::vector<Out> outs(workers);
+    std::vector<std::exception_ptr> errors(workers);
+    auto t0 = std::chrono::steady_clock::now();
+    auto work = [&](unsigned w) {
+        try {
+            Out o; // local: the workers' slots share cache lines
+            for (size_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < tasks.size();) {
+                const Task& t = tasks[k];
+                if (t.kind != 0) {
+                    const uint64_t v = C.groups ? C.g_any(t.x, t.i, a, o.st.nodes_n) : C.phi_any(t.x, t.i, o.st.nodes_n);
+                    o.phi += t.kind > 0 ? v : -v;
+                } else {
+                    if (t.x <= C.limit) ++o.st.trivial; else ++o.st.recursive;
+                    o.p2 += pi_rec(t.x, C, o.st) - t.i;
+                }
+            }
+            outs[w] = o;
+        } catch (...) {
+            errors[w] = std::current_exception();
+        }
+    };
+    if (workers == 1) {
+        work(0);
+    } else {
+        std::vector<std::thread> pool;
+        for (unsigned w = 0; w < workers; ++w) pool.emplace_back(work, w);
+        for (auto& th : pool) th.join();
+    }
+    for (auto& e : errors)
+        if (e) std::rethrow_exception(e);
+
+    r.tasks_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    uint64_t phi_n = phi_top, p2 = 0;
+    if (!p2_rec) {
+        t0 = std::chrono::steady_clock::now();
+        r.pass = p2_by_sieve(n, a, b, C, threads);
+        r.pass_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        p2 = static_cast<uint64_t>(r.pass.p2);
+    }
+    for (const Out& o : outs) {
+        phi_n += o.phi;
+        p2 += o.p2;
+        r.stats.nodes_n += o.st.nodes_n;
+        r.stats.nodes_rec += o.st.nodes_rec;
+        r.stats.recursive += o.st.recursive;
+        r.stats.trivial += o.st.trivial;
+        r.stats.lookups += o.st.lookups;
+    }
+    const uint64_t m = n - phi_n;
+    r.parts = {a, b - a, m, p2, n - 1 - (m - a + p2)};
+    return r;
+}
+
+// y = alpha N^(1/3) in [N^(1/3), sqrt(N)]; alpha <= 0: alpha_default(N).
+// Measured on an i5-11400F, 12 threads: the best alpha is 1-1.5 at 1e11-1e12,
+// 2.5 at 1e13, 4.5-5 at 1e14-1e15, 6-7 at 1e16, 8-10 at 1e17 and 9-14 at
+// 1e18 (flat around it).
+double alpha_default(uint64_t n) {
+    return std::max(1.0, 1.5 * std::log10(static_cast<double>(n)) - 17);
+}
+// At most Y_MAX: lm and the hard leaves' candidates keep n <= y in 32 bits,
+// mu(n) lpf(n) signed.
+constexpr uint64_t Y_MAX = INT32_MAX;
+uint64_t cut_y(u128 n, double alpha) {
+    const uint64_t c3 = icbrt(n), top = std::min(isqrt(n), Y_MAX);
+    const long double y = static_cast<long double>(alpha) * static_cast<long double>(c3);
+    if (y >= static_cast<long double>(top)) return top;
+    return std::max(c3, static_cast<uint64_t>(y));
+}
+
+void usage(const char* prog) {
+    std::fprintf(stderr,
+                 "Usage: %s N [-t THREADS] [--lmo | --legendre | --groups] [--p2-rec] [--seg KIB] [--alpha A]\n"
+                 "       [--int128]\n"
+                 "  pi(N), by default by Gourdon's algorithm (A - B + C + D + Phi0 + Sigma, as\n"
+                 "  primecount implements it), cut at y = alpha N^(1/3), N^(1/3) < y <= sqrt(N).\n"
+                 "  N accepts k/m/b/g/t suffixes and 1e12 notation, up to 10^24; past 2^64\n"
+                 "  Gourdon's algorithm runs on 128-bit arithmetic. The count index needs\n"
+                 "  ~16 bytes per 240 numbers up to sqrt(N): ~10 GiB at 10^22, ~32 GiB at 10^23.\n"
+                 "  pi(N) goes to stdout; the breakdown and the times to stderr.\n"
+                 "  --lmo, --legendre, --groups and --p2-rec take the other way, pi(N) as\n"
+                 "  N - 1 - c(1, N): the composites up to N, by inclusion-exclusion over the\n"
+                 "  primes up to y plus the products p*q of two primes above y, whose pi(N/p)\n"
+                 "  come from one pass of eratostenes' segmented sieve over (N^(1/2), N/y];\n"
+                 "  no table past N^(1/2) is kept.\n"
+                 "  -t, --threads N   threads (default: all hardware threads)\n"
+                 "  --lmo             phi(N, a), the numbers left by the primes up to y, by\n"
+                 "                    Lagarias-Miller-Odlyzko: Legendre's tree cut at y, its\n"
+                 "                    special leaves from one sieve: same result\n"
+                 "  --legendre        the whole of Legendre's tree, with its shortcuts (primorial\n"
+                 "                    table, pi(x) - b + 1): same result\n"
+                 "  --groups          the inclusion-exclusion group by group, without Legendre's\n"
+                 "                    shortcuts: same result\n"
+                 "  --p2-rec          each pi(N/p) solved again by the formula instead of the\n"
+                 "                    sieve pass (phi by LMO unless --legendre or --groups):\n"
+                 "                    same result\n"
+                 "  --seg KIB         the hard leaves' sieve segment in KiB (Gourdon's D, LMO's;\n"
+                 "                    power of 2, 1..1024; default 32)\n"
+                 "  --alpha A         the cut y = A N^(1/3), A >= 1, at most sqrt(N) and 2^31 - 1\n"
+                 "                    (default: by N, 1 with --legendre and --groups): same result\n"
+                 "  --int128          Gourdon's algorithm on 128-bit arithmetic below 2^64 too\n"
+                 "                    (to check it): same result\n"
+                 "  --selftest-pi     check the streaming pi(v) (segmented, no table) against the\n"
+                 "                    count index over [1, sqrt(N)]; prints OK/FAIL and exits\n"
+                 "  --stream-sigma    compute Sigma from one segmented pi(v) sweep (no table) and\n"
+                 "                    from the index, report whether they agree; exits\n",
+                 prog);
+}
+
+// Below this, the default (Gourdon) falls back to LMO.
+constexpr uint64_t GOURDON_MIN = 100;
+
+double seconds_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// --selftest-pi: segmented_pi (no table) must match Counter::upto (the table)
+// at a spread of v across [1, sqrt(N)] -- small values, scattered decades, the
+// ends, and a pseudo-random sample.
+bool run_selftest_pi(const Counter& C, uint64_t sq, unsigned threads) {
+    std::vector<uint64_t> qs;
+    for (uint64_t v = 1; v <= 64 && v <= sq; ++v) qs.push_back(v);
+    for (uint64_t base = 100; base <= sq; base *= 10)
+        for (uint64_t d : {uint64_t(1), uint64_t(2), uint64_t(3), uint64_t(7), uint64_t(9)}) {
+            if (base * d <= sq) qs.push_back(base * d);
+            if (base >= d + 1) qs.push_back(base - d);
+        }
+    uint64_t r = 0x9e3779b97f4a7c15ull;
+    for (int i = 0; i < 4000; ++i) {
+        r = r * 6364136223846793005ull + 1442695040888963407ull;
+        qs.push_back(1 + r % sq);
+    }
+    qs.push_back(sq);
+    if (sq) qs.push_back(sq - 1);
+    std::sort(qs.begin(), qs.end());
+    qs.erase(std::unique(qs.begin(), qs.end()), qs.end());
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<uint64_t> got = segmented_pi(sq, qs, threads);
+    const double s = seconds_since(t0);
+    uint64_t bad = 0;
+    for (size_t j = 0; j < qs.size(); ++j) {
+        const uint64_t want = C.upto(qs[j]);
+        if (got[j] != want) {
+            if (bad < 10)
+                std::fprintf(stderr, "  MISMATCH pi(%llu): stream %llu != table %llu\n",
+                             (unsigned long long)qs[j], (unsigned long long)got[j], (unsigned long long)want);
+            ++bad;
+        }
+    }
+    std::fprintf(stderr, "selftest-pi: %zu points up to %llu, %llu mismatches   %.3fs -> %s\n",
+                 qs.size(), (unsigned long long)sq, (unsigned long long)bad, s, bad ? "FAIL" : "OK");
+    return bad == 0;
+}
+
+// Sigma0..6 (gourdon_terms' closed forms) given a pi(v) function and the
+// Sigma4..6 prime range p[i0, i1) (x_star < p <= N^(1/3)). Shared by the
+// table path (pi = Counter::upto) and the streaming path (pi from a sweep),
+// so --stream-sigma can check the two agree.
+template <typename T, typename PiF>
+u128 sigma_formula(T N, uint64_t y, const Counter& C, uint64_t x_star, size_t i0, size_t i1, PiF pi) {
+    using I = __int128;
+    const uint64_t x13 = icbrt(N), sqrtx = isqrt(N), ny = div64(N, y), sqrt_xy = isqrt(ny);
+    const I A = pi(y), B = pi(x13), Cc = pi(sqrt_xy), D = pi(x_star), P = pi(sqrtx);
+    I s = A - 1 + P * (P - 1) / 2 - A * (A - 1) / 2;                          // Sigma0
+    s += (A - B) * (A - B - 1) / 2;                                             // Sigma1
+    s += A * (B - Cc - Cc * (Cc - 3) / 2 + D * (D - 3) / 2);                    // Sigma2
+    s += B * (B - 1) * (2 * B - 1) / 6 - B - D * (D - 1) * (2 * D - 1) / 6 + D; // Sigma3
+    const uint32_t* p = C.p.data();
+    I s4 = 0, s5 = 0, s6 = 0;
+    for (size_t i = i0; i < i1; ++i) {
+        const uint64_t pp = p[i];
+        if (pp <= sqrt_xy) s4 += I(pi(div64(N, pp * y)));
+        else s5 += I(pi(div64(N, pp * pp)));
+        const I u = pi(isqrt(div64(N, pp)));
+        s6 += u * u;
+    }
+    s += A * s4 + s5 - s6;
+    return static_cast<T>(s);
+}
+
+// --stream-sigma: compute Sigma both from the count index and from one
+// segmented pi(v) sweep (no table), and report whether they agree. Proves one
+// Gourdon term goes table-free on the streaming primitive.
+template <typename T>
+void run_stream_sigma(T N, uint64_t y, const Counter& C, unsigned threads) {
+    const uint64_t x13 = icbrt(N), x14 = isqrt(isqrt(N)), ny = div64(N, y), sqrtx = isqrt(N), sqrt_xy = isqrt(ny);
+    const uint64_t x_star = std::clamp<uint64_t>(std::max(ny / y, x14), 1, y);
+    const uint32_t* p = C.p.data();
+    const size_t i0 = static_cast<size_t>(std::lower_bound(p, p + C.n, static_cast<uint32_t>(x_star + 1)) - p);
+    size_t i1 = i0;
+    while (i1 < C.n && p[i1] <= x13) ++i1;
+
+    auto t0 = std::chrono::steady_clock::now();
+    const u128 st = sigma_formula(N, y, C, x_star, i0, i1, [&](uint64_t v) { return C.upto(v); });
+    const double ts = seconds_since(t0);
+
+    // Sigma's query points -> one sweep up to sqrt(N) -> the same formula.
+    t0 = std::chrono::steady_clock::now();
+    std::vector<uint64_t> qs = {y, x13, sqrt_xy, x_star, sqrtx};
+    for (size_t i = i0; i < i1; ++i) {
+        const uint64_t pp = p[i];
+        qs.push_back(pp <= sqrt_xy ? div64(N, pp * y) : div64(N, pp * pp));
+        qs.push_back(isqrt(div64(N, pp)));
+    }
+    std::sort(qs.begin(), qs.end());
+    qs.erase(std::unique(qs.begin(), qs.end()), qs.end());
+    const std::vector<uint64_t> piv = segmented_pi(sqrtx, qs, threads);
+    const u128 ss = sigma_formula(N, y, C, x_star, i0, i1, [&](uint64_t v) {
+        return piv[static_cast<size_t>(std::lower_bound(qs.begin(), qs.end(), v) - qs.begin())];
+    });
+    const double tss = seconds_since(t0);
+
+    std::fprintf(stderr, "stream-sigma: table %s (%.3fs), stream %s (%.3fs), %zu sweep points -> %s\n",
+                 thousands(st).c_str(), ts, thousands(ss).c_str(), tss, qs.size(),
+                 st == ss ? "MATCH" : "DIFFER");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    u128 n = 0;
+    bool have_n = false, groups = false, p2_rec = false, legendre = false, lmo_only = false, int128 = false;
+    bool selftest_pi = false, stream_sigma = false;
+    uint64_t seg_kib = 32;
+    double alpha = 0; // 0: the default
+    unsigned threads = std::max(1u, std::thread::hardware_concurrency());
+    try {
+        for (int i = 1; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "-h" || a == "--help") {
+                usage(argv[0]);
+                return 0;
+            } else if (a == "-t" || a == "--threads") {
+                if (i + 1 >= argc) throw std::runtime_error(a + " needs a value");
+                threads = std::max(1u, parse_threads(argv[++i]));
+            } else if (a == "--groups") {
+                groups = true;
+            } else if (a == "--legendre") {
+                legendre = true;
+            } else if (a == "--seg") {
+                if (i + 1 >= argc) throw std::runtime_error(a + " needs a value");
+                seg_kib = parse_size(argv[++i]);
+                if (seg_kib == 0 || seg_kib > 1024 || (seg_kib & (seg_kib - 1)))
+                    throw std::runtime_error("--seg: a power of 2 from 1 to 1024 (KiB)");
+            } else if (a == "--alpha") {
+                if (i + 1 >= argc) throw std::runtime_error(a + " needs a value");
+                const std::string v = argv[++i];
+                size_t used = 0;
+                try {
+                    alpha = std::stod(v, &used);
+                } catch (...) {
+                    used = 0;
+                }
+                if (used != v.size() || !(alpha >= 1 && alpha <= 1e6))
+                    throw std::runtime_error("--alpha: a number from 1 to 1e6");
+            } else if (a == "--p2-rec") {
+                p2_rec = true;
+            } else if (a == "--lmo") {
+                lmo_only = true;
+            } else if (a == "--int128") {
+                int128 = true;
+            } else if (a == "--selftest-pi") {
+                selftest_pi = true;
+            } else if (a == "--stream-sigma") {
+                stream_sigma = true;
+            } else if (!have_n) {
+                n = parse_size_wide(a);
+                if (n > COUNT_MAX)
+                    throw std::runtime_error("N out of range: " + a + " (at most " + to_dec(COUNT_MAX) +
+                                             " = 10^24; past it a Gourdon quotient N/x could pass 2^64, "
+                                             "see count.cpp)");
+                have_n = true;
+            } else {
+                throw std::runtime_error("unexpected argument: " + a);
+            }
+        }
+        if (!have_n) throw std::runtime_error("missing N");
+        if (n > UINT64_MAX && (lmo_only || groups || legendre || p2_rec))
+            throw std::runtime_error("past 2^64 - 1 only Gourdon's algorithm (the default) counts: no --lmo, "
+                                     "--legendre, --groups or --p2-rec");
+        if (int128 && (lmo_only || groups || legendre || p2_rec))
+            throw std::runtime_error("--int128 is for Gourdon's algorithm (the default) only");
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "Error: %s\n", e.what());
+        usage(argv[0]);
+        return 1;
+    }
+
+    const auto t_start = std::chrono::steady_clock::now();
+    const uint64_t sq = isqrt(n);
+    const bool lmo = !groups && !legendre;
+    const bool gourdon = !lmo_only && !groups && !legendre && !p2_rec && n >= GOURDON_MIN;
+    const bool wide = gourdon && (int128 || n > UINT64_MAX); // N's arithmetic on 128 bits
+    if (alpha <= 0) alpha = gourdon ? alpha_gourdon(n) : lmo ? alpha_default(static_cast<uint64_t>(n)) : 1;
+    uint64_t y = cut_y(n, alpha);
+    if (gourdon) y = std::min(std::min(sq, Y_MAX), std::max(y, icbrt(n) + 1)); // Gourdon: N^(1/3) < y <= sqrt(N)
+    if (gourdon)
+        std::fprintf(stderr, "count: pi(N) by Gourdon's algorithm, N = %s%s\n", thousands(n).c_str(),
+                     wide ? " (128-bit arithmetic)" : "");
+    else
+    std::fprintf(stderr, "count: pi(N) = N - 1 - c(1, N), N = %s\n  M %s; P2 %s\n", thousands(n).c_str(),
+                 groups ? "group by group (--groups)"
+                 : legendre ? "by Legendre's whole tree (--legendre)"
+                            : "by LMO (Legendre's tree cut at y, special leaves sieved)",
+                 p2_rec ? "by recursion (--p2-rec)" : "by one sieve pass");
+    std::fprintf(stderr, "  N^(1/3) = %s, N^(1/2) = %s; y = %s (alpha %g)\n", thousands(icbrt(n)).c_str(),
+                 format_thousands(sq).c_str(), format_thousands(y).c_str(), alpha);
+
+    // The only sieve: every prime up to sqrt(N). Gourdon lists them only up to
+    // max(y, N^(3/8)), the largest prime it reads by index (A's q <= sqrt(N /
+    // p), p > N^(1/4)); B walks the rest from the bitmap.
+    auto t0 = std::chrono::steady_clock::now();
+    const uint64_t list_to = gourdon ? std::min(sq, std::max(y, isqrt(div64(n, std::max<uint64_t>(1, isqrt(sq)))))) : sq;
+    Counter C;
+    C.limit = sq;
+    C.groups = groups;
+    {
+        const Presieve presieve = build_presieve(PRESIEVE_GROUPS);
+        const BasePrimes base = sieve_base_primes(sq, presieve, threads);
+        C.p.reserve(gourdon ? 0 : base.count + 1);
+        for (uint64_t q : WHEEL_PRIMES)
+            if (q <= sq) C.p.push_back(static_cast<uint32_t>(q));
+        base.for_each(0, list_to + 1, [&](uint64_t q) { C.p.push_back(static_cast<uint32_t>(q)); });
+        C.n = C.p.size();
+        C.p.push_back(UINT32_MAX);
+        C.pi_words.resize(base.bits.size() + 1);
+        uint64_t before = 0;
+        for (size_t i = 0; i < base.bits.size(); ++i) {
+            C.pi_words[i] = {base.bits[i], before};
+            before += static_cast<uint64_t>(__builtin_popcountll(base.bits[i]));
+        }
+        C.pi_words.back() = {0, before};
+    }
+    std::fprintf(stderr, "  sieve up to %s (eratostenes base sieve): %s primes, listed up to %s   %.3fs\n",
+                 thousands(sq).c_str(), thousands(C.upto(sq)).c_str(), thousands(list_to).c_str(), seconds_since(t0));
+
+    if (selftest_pi) return run_selftest_pi(C, sq, threads) ? 0 : 1;
+    if (stream_sigma) {
+        if (!gourdon) {
+            std::fprintf(stderr, "--stream-sigma needs Gourdon's algorithm (the default)\n");
+            return 1;
+        }
+        if (wide) run_stream_sigma<u128>(n, y, C, threads);
+        else run_stream_sigma<uint64_t>(static_cast<uint64_t>(n), y, C, threads);
+        return 0;
+    }
+
+    if (gourdon) {
+        const GourdonRun G = wide ? pi_gourdon<u128>(n, y, C, threads, seg_kib * 8192)
+                                  : pi_gourdon<uint64_t>(static_cast<uint64_t>(n), y, C, threads, seg_kib * 8192);
+        const LmoStats& L = G.lmo;
+        auto th = [](u128 v) { return thousands(v); };
+        auto sg = [&](u128 v) { return thousands_signed(v, G.wide); };
+        std::fprintf(stderr, "  Gourdon: pi(N) = A - B + C + D + Phi0 + Sigma, k = %s, x* = %s\n"
+                             "    mu/lpf table up to y   %.3fs\n"
+                             "    Sigma = %s   %.3fs\n"
+                             "    Phi0  = %s   %.3fs\n"
+                             "    A + C = %s: %s + %s primes, %s reads in %s segments, %s leaves p q r   %.3fs\n"
+                             "    B     = %s: one sieve pass over (%s, %s]   %.3fs\n"
+                             "    D     = %s: %s hard leaves on %s levels (primes up to %s), sieve over [1, %s):\n"
+                             "            %s segments of %s KiB in %s chunks; hyperbola on %s levels: %s primes, %s events   %.3fs\n",
+                     th(G.g.k).c_str(), th(G.g.x_star).c_str(), G.lm_s, sg(G.g.sigma).c_str(), G.g.sigma_s,
+                     sg(G.g.phi0).c_str(), G.g.phi0_s, sg(G.ac).c_str(), th(G.ac_st.c_primes).c_str(),
+                     th(G.ac_st.a_primes).c_str(), th(G.ac_st.leaves).c_str(), th(G.ac_st.segments).c_str(),
+                     th(G.ac_st.c1_leaves).c_str(), G.ac_s,
+                     sg(G.b).c_str(), th(sq).c_str(), th(G.pass.top).c_str(), G.b_s,
+                     sg(G.d).c_str(), th(L.hard).c_str(), th(L.levels).c_str(),
+                     th(L.top_prime).c_str(), th(L.top).c_str(), th(L.segments).c_str(), th(L.seg_bytes / 1024).c_str(),
+                     th(L.chunks).c_str(), th(L.hyp_levels).c_str(), th(L.hyp_primes).c_str(),
+                     th(L.hyp_events).c_str(), G.d_s);
+        std::fprintf(stderr, "Done. pi(%s) = %s\n" "  total: %.3fs (%u threads)\n", th(n).c_str(), th(G.pi).c_str(),
+                     seconds_since(t_start), threads);
+        std::printf("%s\n", to_dec(G.pi).c_str());
+        return 0;
+    }
+    const uint64_t n64 = static_cast<uint64_t>(n); // below 2^64 here
+    const Result r = pi_parallel(n64, y, C, threads, p2_rec, lmo, seg_kib * 8192);
+    const Parts& q = r.parts;
+    if (n64 > sq) {
+        std::fprintf(stderr, "  TN: %s primes <= y;  SN: %s primes in (y, N^(1/2)]\n",
+                     format_thousands(q.t).c_str(), format_thousands(q.s).c_str());
+        std::fprintf(stderr, "  M  = multiples of TN in [1, N]:  %s\n", format_thousands(q.m).c_str());
+        std::fprintf(stderr, "  P2 = sum over SN of pi(N/p) - pi(p-1):  %s\n", format_thousands(q.p2).c_str());
+        if (p2_rec) {
+            std::fprintf(stderr, "       pi(N/p): %s solved again by the formula, %s read from the count index\n",
+                         format_thousands(r.stats.recursive).c_str(), format_thousands(r.stats.trivial).c_str());
+            std::fprintf(stderr, "       inside those: %s more values read from it\n",
+                         format_thousands(r.stats.lookups - r.stats.trivial).c_str());
+        } else if (r.pass.top > sq) {
+            std::fprintf(stderr, "       pi(N/p): one sieve pass over (%s, %s], %s base primes, %s chunks of %s KiB segments   %.3fs\n",
+                         format_thousands(sq).c_str(), format_thousands(r.pass.top).c_str(),
+                         format_thousands(r.pass.base_primes).c_str(), format_thousands(r.pass.chunks).c_str(),
+                         format_thousands(r.pass.segment_bytes / 1024).c_str(), r.pass_s);
+        }
+        std::fprintf(stderr, "  c(1, N) = M - |TN| + P2 = %s\n", format_thousands(q.m - q.t + q.p2).c_str());
+        if (r.by_lmo) {
+            const LmoStats& L = r.lmo;
+            std::fprintf(stderr, "  phi(N, |TN|) = N - M by LMO, cut at y = %s:\n", format_thousands(L.y).c_str());
+            std::fprintf(stderr, "    ordinary leaves: %s   %.3fs\n", format_thousands(L.ordinary).c_str(), L.ordinary_s);
+            std::fprintf(stderr, "    easy special leaves (pi(v) - b + 1): %s   %.3fs\n", format_thousands(L.easy).c_str(),
+                         L.easy_s);
+            std::fprintf(stderr, "    hard special leaves: %s on %s levels (primes up to %s), sieve over [1, %s):\n"
+                                 "      %s segments of %s KiB in %s chunks   %.3fs\n",
+                         format_thousands(L.hard).c_str(), format_thousands(L.levels).c_str(),
+                         format_thousands(L.top_prime).c_str(), format_thousands(L.top).c_str(),
+                         format_thousands(L.segments).c_str(), format_thousands(L.seg_bytes / 1024).c_str(),
+                         format_thousands(L.chunks).c_str(), L.hard_s);
+        }
+        if (p2_rec)
+            std::fprintf(stderr, "  %s: %s for N, %s for its pi(N/p)   %.3fs (%s tasks)\n",
+                         groups ? "inclusion-exclusion terms" : "phi nodes", format_thousands(r.stats.nodes_n).c_str(),
+                         format_thousands(r.stats.nodes_rec).c_str(), r.tasks_s, format_thousands(r.tasks).c_str());
+        else if (!r.by_lmo)
+            std::fprintf(stderr, "  %s: %s for N   %.3fs (%s tasks)\n",
+                         groups ? "inclusion-exclusion terms" : "phi nodes", format_thousands(r.stats.nodes_n).c_str(),
+                         r.tasks_s, format_thousands(r.tasks).c_str());
+    }
+    std::fprintf(stderr, "Done. pi(%s) = %s\n  total: %.3fs (%u threads)\n", format_thousands(n64).c_str(),
+                 format_thousands(q.pi).c_str(), seconds_since(t_start), threads);
+    std::printf("%llu\n", static_cast<unsigned long long>(q.pi));
+    return 0;
+}

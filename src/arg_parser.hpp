@@ -69,11 +69,10 @@ struct Options {
 struct SizeOutOfRange : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
-inline uint64_t parse_size(const std::string& raw) {
+// parse_size_wide: the same up to 2^128 - 1 (count's N), past it SizeOutOfRange.
+inline unsigned __int128 parse_size_wide(const std::string& raw) {
     const auto invalid = [&] { return std::runtime_error("invalid size value: " + raw); };
-    const auto out_of_range = [&] {
-        return SizeOutOfRange("size out of range: " + raw + " (at most " + std::to_string(UINT64_MAX) + " = 2^64 - 1)");
-    };
+    const auto out_of_range = [&] { return SizeOutOfRange("size out of range: " + raw + " (at most 2^128 - 1)"); };
     if (raw.empty()) throw std::runtime_error("empty size value");
     std::string s = raw;
     int exp10 = 0;
@@ -126,11 +125,23 @@ inline uint64_t parse_size(const std::string& raw) {
         mant /= 10;
     }
     for (; exp10 > 0; --exp10) {
-        if (mant > UINT64_MAX) throw out_of_range();
+        if (mant > ~u128{0} / 10) throw out_of_range();
         mant *= 10;
     }
-    if (mant > UINT64_MAX) throw out_of_range();
-    return static_cast<uint64_t>(mant);
+    return mant;
+}
+inline uint64_t parse_size(const std::string& raw) {
+    const auto out_of_range = [&] {
+        return SizeOutOfRange("size out of range: " + raw + " (at most " + std::to_string(UINT64_MAX) + " = 2^64 - 1)");
+    };
+    unsigned __int128 v;
+    try {
+        v = parse_size_wide(raw);
+    } catch (const SizeOutOfRange&) {
+        throw out_of_range();
+    }
+    if (v > UINT64_MAX) throw out_of_range();
+    return static_cast<uint64_t>(v);
 }
 
 // The largest N. Activation computes p * m up to start + 14p (the sparse

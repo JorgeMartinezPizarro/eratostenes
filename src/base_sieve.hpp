@@ -4,6 +4,7 @@
 // pre-sieve pattern and the small tier's whole-turn kernel.
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -100,23 +101,34 @@ struct BasePrimes {
     }
 };
 
-// sieve_base_primes's window: 64 KiB of bitmap (~2M numbers), at least the
-// largest crossing-off prime (65,536 bytes of turn), crossed off in halves of
-// 32 KiB, an L1d-sized slice like the small tier's sub-block.
-constexpr uint64_t BASE_WINDOW_BYTES = 64 * 1024;
-constexpr uint64_t BASE_HALF_BYTES = BASE_WINDOW_BYTES / 2;
+// sieve_base_primes's window: by default 64 KiB of bitmap (~2M numbers),
+// crossed off in halves of 32 KiB, an L1d-sized slice like the small tier's
+// sub-block. The window must hold the largest crossing-off prime's turn (p
+// bytes), up to isqrt(limit): for limit <= 2^32 that is <= 65,536 and the
+// window stays 64 KiB (the main sieve's case, unchanged); past 2^32 (count's
+// N > 2^64) it grows to the next power of two >= isqrt(limit).
+constexpr uint64_t BASE_WINDOW_MIN = 64 * 1024;
+inline uint64_t base_window_bytes(uint64_t limit) {
+    uint64_t w = BASE_WINDOW_MIN;
+    const uint64_t root = isqrt(limit); // the largest possible crossing prime
+    while (w < root) w <<= 1;
+    return w;
+}
 
-// The base primes up to limit, sieved into the wheel bitmap itself, one
-// 64 KiB window at a time: the pre-sieve fill marks the multiples of 7..163
-// (and leaves those primes themselves alone, see Presieve::self_k), then every
-// prime from 167 to isqrt(limit) (at most 65,536 for any 64-bit N) is crossed
-// off by whole mod-30 turns (erat::cross_turns_class), the primes up to 32 KiB
-// a half-window at a time and the rest over the whole window, and each word
-// goes into the bitmap inverted (set bit = prime). A turn's last hits land in
-// the next half or in a spill area after the window, which the next window
-// ORs in after its fill. The windows are split into up to `threads`
-// contiguous parts, sieved in parallel; a part's last spill is dropped, since
-// the next part starts every prime from its own first hit. See
+// The base primes up to limit, sieved into the wheel bitmap itself, one window
+// at a time: the pre-sieve fill marks the multiples of 7..163 (and leaves
+// those primes themselves alone, see Presieve::self_k), then every prime from
+// 167 to isqrt(limit) is crossed off by whole mod-30 turns
+// (erat::cross_turns_class), the primes up to half a window a half-window at a
+// time and the rest over the whole window, and each word goes into the bitmap
+// inverted (set bit = prime). A turn's last hits land in the next half or in a
+// spill area after the window, which the next window ORs in after its fill.
+// The windows are split into contiguous parts, handed out to `threads` workers
+// and sieved in parallel; a part's last spill is dropped, since the next part
+// starts every prime from its own first hit. A part spans at most PART_CAP
+// bytes so a prime's position within it (DenseState's 32-bit pos, relative to
+// the part start) never overflows -- the bitmap passes 2 GiB once sqrt(N)
+// passes ~6e10 (N ~ 4e21). See
 // docs/RESEARCH.md#the-base-prime-sieve-by-whole-mod-30-turns-in-64-kib-windows-kept-2026-12-02.
 inline BasePrimes sieve_base_primes(uint64_t limit, const Presieve& presieve, unsigned threads = 1) {
     BasePrimes b;
@@ -140,13 +152,22 @@ inline BasePrimes sieve_base_primes(uint64_t limit, const Presieve& presieve, un
             }
         }
 
+        const uint64_t W = base_window_bytes(limit);        // window bytes
+        const uint64_t HALF = W / 2;
+        const uint64_t WK = W * 8;                          // window wheel indices (bits)
         const uint64_t total_k = b.bits.size() * 64;
-        constexpr uint64_t WK = BASE_WINDOW_BYTES * 8;
         const uint64_t windows = (total_k + WK - 1) / WK;
-        const uint64_t parts = std::clamp<uint64_t>(windows / 4, 1, std::max(1u, threads));
+        // Each part at most PART_CAP bytes (DenseState's pos is 32-bit, relative
+        // to the part), and at least `threads` parts for parallelism when the
+        // bitmap allows it.
+        constexpr uint64_t PART_CAP = uint64_t{1} << 30; // 1 GiB, safely < 2^31
+        const uint64_t cap_win = std::max<uint64_t>(1, PART_CAP / W);
+        const uint64_t want = std::max<uint64_t>(1, (windows + std::max(1u, threads) - 1) / std::max(1u, threads));
+        const uint64_t win_per_part = std::min(want, cap_win);
+        const uint64_t parts = (windows + win_per_part - 1) / win_per_part;
         auto run = [&](uint64_t t) {
-            const uint64_t k_lo = windows * t / parts * WK;
-            const uint64_t k_hi = std::min(total_k, windows * (t + 1) / parts * WK);
+            const uint64_t k_lo = t * win_per_part * WK;
+            const uint64_t k_hi = std::min(total_k, (t + 1) * win_per_part * WK);
             // Each prime's first hit at or past the part's start (and its
             // square). A turn wholly inside the part starts at its base: the
             // hits before the first one are multiples p*m with m < p, composite
@@ -159,10 +180,9 @@ inline BasePrimes sieve_base_primes(uint64_t limit, const Presieve& presieve, un
                 const uint64_t qp = d.qw >> 6, pr = (d.qw >> 3) & 7;
                 const int64_t base = static_cast<int32_t>(d.pos);
                 if (base < 0) { pend.push_back(d); continue; }
-                (p <= BASE_HALF_BYTES ? lo : hi)[pr].push_back(
+                (p <= HALF ? lo : hi)[pr].push_back(
                     {static_cast<uint32_t>((qp << 6) | (pr << 3)), static_cast<uint32_t>(base)});
             }
-            constexpr uint64_t W = BASE_WINDOW_BYTES;
             std::vector<uint64_t> win(2 * W / 8, 0); // the window, then its spill area
             uint8_t* const s = reinterpret_cast<uint8_t*>(win.data());
             for (uint64_t k = k_lo; k < k_hi; k += WK) {
@@ -180,12 +200,12 @@ inline BasePrimes sieve_base_primes(uint64_t limit, const Presieve& presieve, un
                             s[base + erat::small_offset(qp, pr, h)] |=
                                 static_cast<uint8_t>(1u << WHEEL_POS[WHEEL_R[pr] * WHEEL_R[h] % WHEEL_MOD]);
                         base += 30 * qp + WHEEL_R[pr];
-                        (30 * qp + WHEEL_R[pr] <= BASE_HALF_BYTES ? lo : hi)[pr].push_back(
+                        (30 * qp + WHEEL_R[pr] <= HALF ? lo : hi)[pr].push_back(
                             {static_cast<uint32_t>((qp << 6) | (pr << 3)), static_cast<uint32_t>(base)});
                     }
                 }
-                for (uint64_t h = 0; h < bytes; h += BASE_HALF_BYTES) {
-                    const uint64_t e = std::min(h + BASE_HALF_BYTES, bytes);
+                for (uint64_t h = 0; h < bytes; h += HALF) {
+                    const uint64_t e = std::min(h + HALF, bytes);
                     const uint64_t rb = e == bytes ? bytes : 0;
                     erat::cross_turns_class<0>(s, e, lo[0].data(), lo[0].data() + lo[0].size(), rb);
                     erat::cross_turns_class<1>(s, e, lo[1].data(), lo[1].data() + lo[1].size(), rb);
@@ -211,11 +231,18 @@ inline BasePrimes sieve_base_primes(uint64_t limit, const Presieve& presieve, un
                     out[count / 64 - 1] &= (uint64_t{1} << (b.k_end & 63)) - 1;
             }
         };
-        if (parts == 1) {
-            run(0);
+        const uint64_t workers = std::min<uint64_t>(std::max(1u, threads), parts);
+        if (workers == 1) {
+            for (uint64_t t = 0; t < parts; ++t) run(t);
         } else {
+            // parts may exceed workers when the window-size cap forces more
+            // parts than threads: hand them out from a shared counter.
+            std::atomic<uint64_t> next{0};
             std::vector<std::thread> pool;
-            for (uint64_t t = 0; t < parts; ++t) pool.emplace_back(run, t);
+            for (uint64_t w = 0; w < workers; ++w)
+                pool.emplace_back([&]() {
+                    for (uint64_t t = next.fetch_add(1); t < parts; t = next.fetch_add(1)) run(t);
+                });
             for (auto& th : pool) th.join();
         }
     }

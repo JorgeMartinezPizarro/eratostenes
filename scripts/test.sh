@@ -1,5 +1,5 @@
 #!/bin/bash
-# Regression test, in six parts:
+# Regression test, in seven parts:
 #   1. pi(N) against primecount (--nth-prime/plain, independent of this
 #      project -- see https://github.com/kimwalisch/primecount) for
 #      N = 1e8..1e11, count mode.
@@ -20,6 +20,11 @@
 #   6. Ranges (--start): printed tails of [0, 2e6] against the same tail of
 #      the awk sieve, and ranges in the real sparse regime (the last 1e8 and
 #      1e7 below 1e15) counted and printed against primecount.
+#   7. count (src/count/count.cpp), the other program: pi(N) at small N
+#      at the cubes and squares of primes and next to them, and at
+#      N = 1e9..1e15 (Gourdon, the default, and --lmo, --legendre, --groups,
+#      --p2-rec, other alphas and the smallest segment), against primecount,
+#      on one thread and on all.
 # The expected values come from primecount and the awk sieve, not from
 # hardcoded constants -- primecount must be installed (Debian/Ubuntu:
 # package primecount-bin; see docker/Dockerfile, stage "dev").
@@ -29,9 +34,10 @@ set -u
 cd "$(dirname "$0")/.."
 
 BIN=./eratostenes
+COUNT=./count
 # Windows (MSYS2): name the .exe, or a leftover Linux build called
 # `eratostenes` in the same folder would be taken (and can't run there).
-case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) BIN=./eratostenes.exe ;; esac
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) BIN=./eratostenes.exe; COUNT=./count.exe ;; esac
 PRIMECOUNT=${PRIMECOUNT:-primecount}
 THREADS=${THREADS:-$(nproc 2>/dev/null || echo 4)}
 
@@ -379,6 +385,64 @@ N6=1000000000000000; S6=999999990000000
 pi_before=$("$PRIMECOUNT" $((S6 - 1)))
 check_print_stream $(( $("$PRIMECOUNT" "$N6") - pi_before )) 5 "$pi_before" "--print [1e15 - 1e7, 1e15]" \
     < <("$BIN" "$N6" --start "$S6" -t "$THREADS" --print 2>/dev/null)
+
+# --- 7: count, the other program, against primecount ---
+# Every N up to 100; the cubes and squares of primes and their neighbours,
+# where N^(1/3) or N^(1/2) crosses a prime (a cube p^3 must fall in the
+# inclusion-exclusion, not in the pairs); then larger N, where pi(N/p) is
+# solved again by the formula, both ways of computing phi.
+if [ ! -x "$COUNT" ]; then
+    echo "FAIL count: $COUNT not built (make builds it with eratostenes)"
+    fail=1
+else
+    ns7=$(seq 0 100)
+    for p in 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47 53 59 61 67 71 73 79 83 89 97; do
+        ns7="$ns7 $((p * p - 1)) $((p * p)) $((p * p + 1)) $((p * p * p - 1)) $((p * p * p)) $((p * p * p + 1))"
+    done
+    bad7=0
+    for n in $ns7; do
+        expected=$("$PRIMECOUNT" "$n")
+        for t in 1 "$THREADS"; do
+            for mode in "" --lmo --legendre; do
+                actual=$("$COUNT" "$n" -t "$t" $mode 2>/dev/null)
+                if [ "$actual" != "$expected" ]; then
+                    printf "FAIL count N=%s -t %s %s: expected=%s got=%s\n" "$n" "$t" "$mode" "$expected" "${actual:-<no output>}"
+                    bad7=1
+                fi
+            done
+        done
+    done
+    if [ "$bad7" -eq 0 ]; then
+        printf "OK   %-40s %s values, -t 1 and -t %s, Gourdon, --lmo and --legendre\n" "count, small N" "$(echo $ns7 | wc -w)" "$THREADS"
+    else
+        fail=1
+    fi
+    # The default (Gourdon's algorithm) on one thread and on all, also with
+    # the smallest segment (D's hyperbola queries and events cut by many
+    # segment edges) and away from its default alpha; its 128-bit arithmetic
+    # (--int128, the same path 2^64 takes); phi by LMO and P2 by
+    # one sieve pass (--lmo), also with its smallest segment; the whole
+    # Legendre tree (--legendre); group by group (--groups, linear in N: only
+    # the smaller N); P2 by recursion (--p2-rec).
+    for spec in "1000000000" "12345678901" "100000000000" "1000000000000" "10000000000000" "10000000000000 --seg 1" \
+                "100000000000000" "100000000000000 --alpha 2" "1000000000000000 --alpha 30" "1000000000000000 --seg 1" \
+                "12345678901 --int128" "1000000000000 --int128" "100000000000000 --int128" \
+                "12345678901 --lmo" "1000000000000 --lmo" "10000000000000 --lmo" "12345678901 --lmo --seg 1" \
+                "1000000000000 --lmo --alpha 10" "1000000000000 --legendre" "1000000000 --groups" "12345678901 --groups" \
+                "12345678901 --p2-rec" "1000000000000 --legendre --p2-rec"; do
+        read -r n mode <<< "$spec"
+        expected=$("$PRIMECOUNT" "$n")
+        for t in 1 "$THREADS"; do
+            actual=$("$COUNT" "$n" -t "$t" $mode 2>/dev/null)
+            if [ "$actual" == "$expected" ]; then
+                printf "OK   %-40s pi(N)=%s\n" "count N=$n -t $t $mode" "$actual"
+            else
+                printf "FAIL %-40s expected=%s got=%s\n" "count N=$n -t $t $mode" "$expected" "${actual:-<no output>}"
+                fail=1
+            fi
+        done
+    done
+fi
 
 if [ "$fail" -eq 0 ]; then
     echo "All tests OK."

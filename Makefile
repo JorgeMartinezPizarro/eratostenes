@@ -20,15 +20,19 @@ CXXFLAGS_DEBUG    := $(CXXFLAGS_COMMON) -O0 -g $(SANITIZE)
 
 BIN     := eratostenes$(EXE)
 BIN_DEBUG := eratostenes_debug$(EXE)
+BIN_COUNT := count$(EXE)
 SRC_DIR := src
 SRCS    := $(wildcard $(SRC_DIR)/*.cpp)
 HEADERS := $(wildcard $(SRC_DIR)/*.hpp)
 
-# One obj/<profile>/ per build profile: their flags differ, so their .o
-# files can't be shared.
-OBJ_DIR_RELEASE  := obj/release
-OBJ_DIR_PORTABLE := obj/portable
-OBJ_DIR_DEBUG    := obj/debug
+# One obj/<compiler>/<profile>/ per compiler and build profile: profiles
+# differ in flags, and the same checkout is built from WSL (Debian's GCC) and
+# from MSYS2 (MinGW GCC), whose objects and LTO bytecode can't be mixed
+# ("bytecode stream ... generated with LTO version 16.0 instead of 14.0").
+BUILD_TAG := $(shell $(CXX) -dumpmachine)-$(shell $(CXX) -dumpversion)
+OBJ_DIR_RELEASE  := obj/$(BUILD_TAG)/release
+OBJ_DIR_PORTABLE := obj/$(BUILD_TAG)/portable
+OBJ_DIR_DEBUG    := obj/$(BUILD_TAG)/debug
 
 OBJS_RELEASE  := $(SRCS:$(SRC_DIR)/%.cpp=$(OBJ_DIR_RELEASE)/%.o)
 OBJS_PORTABLE := $(SRCS:$(SRC_DIR)/%.cpp=$(OBJ_DIR_PORTABLE)/%.o)
@@ -41,15 +45,26 @@ GIT_DESC := $(shell git describe --always --dirty 2>/dev/null || echo "?")
 COMPOSE_ENV := -e ERATOSTENES_COMMIT=$(GIT_DESC)
 
 .PHONY: all portable debug clean fclean re docker run variant \
-        test benchmark benchmark-tails benchmark-mini benchmark-ab benchmark-print docker-dev docker-test \
+        test benchmark benchmark-tails benchmark-count benchmark-mini benchmark-ab benchmark-print docker-dev docker-test \
         docker-benchmark docker-benchmark-tails docker-benchmark-mini docker-benchmark-ab \
         docker-benchmark-print
 
 # --- release (default) ---
-all: $(BIN)
+all: $(BIN) $(BIN_COUNT)
 
 $(BIN): $(OBJS_RELEASE)
 	$(CXX) $(CXXFLAGS_RELEASE) -o $@ $(OBJS_RELEASE)
+
+# count: pi(N) by Gourdon's algorithm, or (--lmo, --legendre, --groups) by
+# inclusion-exclusion over the primes up to y plus the products of two primes
+# above it (src/count/count.cpp), on eratostenes' base-prime sieve. Its own
+# program, one file: src/count/ stays out of SRCS.
+$(BIN_COUNT): $(SRC_DIR)/count/count.cpp $(HEADERS)
+	$(CXX) $(CXXFLAGS_RELEASE) -I$(SRC_DIR) -o $@ $<
+ifneq ($(BIN_COUNT),count)
+.PHONY: count
+count: $(BIN_COUNT)
+endif
 
 # A test binary with extra compile flags, for an A/B against the normal one
 # (sparse_tier.hpp's ERA_* knobs or any compiler flag). Always rebuilt:
@@ -85,7 +100,7 @@ clean:
 	rm -f $(BIN_VARIANT); rm -rf obj
 
 fclean: clean
-	rm -f $(BIN) $(BIN_DEBUG)
+	rm -f $(BIN) $(BIN_DEBUG) $(BIN_COUNT)
 
 re: fclean all
 
@@ -100,7 +115,7 @@ run:
 
 # Correctness against primecount: counts, tails, --print output, argument
 # errors (scripts/test.sh). THREADS=N fixes the thread count.
-test: $(BIN)
+test: $(BIN) $(BIN_COUNT)
 	./scripts/test.sh
 
 # eratostenes vs primesieve, count mode (scripts/benchmark.sh): the tables
@@ -115,6 +130,14 @@ benchmark:
 # Example: REPS=2 THREADS=2 make benchmark-tails
 benchmark-tails: $(BIN)
 	bash scripts/benchmark_tails.sh
+
+# count against primecount (scripts/benchmark_count.sh): pi(N) at
+# 1e10..1e18, same threads for both, every result cross-checked; a markdown
+# table of the mean times. NS/REPS/THREADS/COUNT_ARGS/WARMUP from the
+# environment or the command line.
+# Example: make benchmark-count NS="1e16 1e17 1e18" REPS=3
+benchmark-count: $(BIN_COUNT)
+	bash scripts/benchmark_count.sh
 
 # Short diagnosis of a machine (scripts/benchmark_mini.sh): caches per
 # sysfs, the automatic choices, and a sweep of segment, sparse cutoff and

@@ -48,6 +48,7 @@ make test             # checks counts and --print against primecount and an
                       # independent sieve, across N and parameter combinations
 make benchmark        # Count-only times against primesieve, N = 1e10..1e13
 make benchmark-tails  # Count-only, the last 1e11 numbers below 1e13..1e18
+make benchmark-count  # count (pi(N) by Gourdon) against primecount, N = 1e10..1e18
 make benchmark-print  # --print against primesieve --print, N = 1e8..1e10
 ```
 

@@ -4,4 +4,5 @@ eratostenes_debug
 *.o
 /obj/
 eratostenes_variant
+/count
 *.exe
