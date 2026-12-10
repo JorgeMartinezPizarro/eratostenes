@@ -988,81 +988,30 @@ uint64_t sum_pi_quot(const Counter& C, const Recips& R, uint64_t X, uint64_t lo,
     return s;
 }
 
-// A + C's reads in one segment [low, high) of v, low > 0 a multiple of 240:
-// per turn of the wheel (30 numbers, a byte of the bitmap) the primes from
-// low to it, with the byte in the low 8 bits, so that pi(v) is that entry
-// plus a table read for v mod 30. Against Counter::upto: no popcount, no
-// shift of a mask, and v / 30 on 32 bits when v < 2^32, which leaves the
-// multiplier port (popcount's too on Intel) half the uops per read.
+// A + C's reads in one segment [low, high) of v, low > 0 a multiple of 240,
+// from a table per pair of numbers: u[i] = the primes in [low, low + 2i],
+// 16 bits each (a byte per number). An even v is no prime past 2, so
+// pi(low + d) = pi(low - 1) + u[(d + 1) / 2] for d even or odd. Against
+// Counter::upto: no popcount, no mask, no v / 30 or v mod 30, one load per
+// read after the quotient. The table (120 KiB at the default segment) is
+// out of L1 and in L2; smaller segments fit L1 but lose on the
+// per-segment work (docs/RESEARCH.md).
 #ifndef AC_PI_SEG_SET
 #define AC_PI_SEG_SET 1
 #endif
 constexpr bool AC_PI_SEG = AC_PI_SEG_SET;
-struct PiLut {
-    uint8_t v[256][32]; // [byte][r]: its bits of the wheel numbers <= r in the turn
-};
-constexpr PiLut make_pi_lut() {
-    PiLut t{};
-    for (unsigned b = 0; b < 256; ++b)
-        for (unsigned r = 0; r < WHEEL_MOD; ++r) {
-            unsigned c = 0;
-            for (unsigned i = 0; i < K30.v[r]; ++i) c += (b >> i) & 1;
-            t.v[b][r] = static_cast<uint8_t>(c);
-        }
-    return t;
-}
-constexpr PiLut PI_LUT = make_pi_lut();
-struct PiSeg {
-    std::vector<uint32_t> t; // per turn from low: primes from low to the turn << 8 | its byte
-    uint64_t q0 = 0;         // low / 30
-    uint64_t base = 0;       // pi(low - 1)
-    void build(const Counter& C, uint64_t low, uint64_t high) {
-        const uint64_t w0 = low / 240, nq = (high - low + WHEEL_MOD - 1) / WHEEL_MOD;
-        if (t.size() < nq) t.resize(nq);
-        q0 = low / WHEEL_MOD;
-        base = WHEEL_PRIMES.size() + C.pi_words[w0].before;
-        uint32_t rel = 0;
-        for (uint64_t i = 0; i < nq; ++i) {
-            const uint32_t b = static_cast<uint32_t>(C.pi_words[w0 + i / 8].bits >> (8 * (i % 8))) & 255;
-            t[i] = rel << 8 | b;
-            rel += PI_LUT.v[b][WHEEL_MOD - 1];
-        }
-    }
-};
-// sum_pi_quot with every quotient in S's segment; V32: they are below 2^32.
-template <bool V32>
-uint64_t sum_pi_seg(const PiSeg& S, const Recips& R, uint64_t X, uint64_t lo, uint64_t hi) {
-    const uint64_t* const m = R.m.data();
-    const uint8_t* const sh = R.sh.data();
-    const uint32_t* const t = S.t.data();
-    const uint64_t q0 = S.q0;
-    auto pi = [&](uint64_t j) __attribute__((always_inline)) {
-        const uint64_t v = static_cast<uint64_t>((static_cast<unsigned __int128>(X) * m[j]) >> 64) >> sh[j];
-        const uint64_t q = V32 ? uint64_t{static_cast<uint32_t>(v) / uint32_t{WHEEL_MOD}} : v / WHEEL_MOD;
-        const uint32_t e = t[q - q0];
-        return uint64_t{e >> 8} + PI_LUT.v[e & 255][v - q * WHEEL_MOD];
-    };
-    uint64_t s = (hi - lo) * S.base, j = lo;
-    for (; j + 4 <= hi; j += 4) s += pi(j) + pi(j + 1) + pi(j + 2) + pi(j + 3);
-    for (; j < hi; ++j) s += pi(j);
-    return s;
-}
-
-// The same reads from a table per pair of numbers: u[i] = the primes in
-// [low, low + 2i], 16 bits each (a byte per number). An even v is no prime
-// past 2, so pi(low + d) = base + u[(d + 1) / 2] for d even or odd: no v / 30,
-// no v mod 30, no second table, a shift and one load per read.
-#ifndef AC_PI_PAIRS_SET
-#define AC_PI_PAIRS_SET 1
-#endif
-constexpr bool AC_PI_PAIRS = AC_PI_PAIRS_SET;
 struct PairLut {
     uint8_t v[256][16]; // [byte][k]: its bits of the wheel numbers <= 2k in the turn (k = 15: all)
 };
 constexpr PairLut make_pair_lut() {
     PairLut t{};
     for (unsigned b = 0; b < 256; ++b)
-        for (unsigned k = 0; k < 16; ++k) t.v[b][k] = PI_LUT.v[b][std::min(2 * k, unsigned{WHEEL_MOD} - 1)];
+        for (unsigned k = 0; k < 16; ++k) {
+            const unsigned r = std::min(2 * k, unsigned{WHEEL_MOD} - 1);
+            unsigned c = 0;
+            for (unsigned i = 0; i < K30.v[r]; ++i) c += (b >> i) & 1;
+            t.v[b][k] = static_cast<uint8_t>(c);
+        }
     return t;
 }
 constexpr PairLut PAIR_LUT = make_pair_lut();
@@ -1088,6 +1037,7 @@ struct PiPairs {
         for (unsigned k = 0; k < 16; ++k) u[15 * (nq - 1) + k] = static_cast<uint16_t>(rel + row[k]);
     }
 };
+// sum_pi_quot with every quotient in S's segment.
 uint64_t sum_pi_pairs(const PiPairs& S, const Recips& R, uint64_t X, uint64_t lo, uint64_t hi) {
     const uint64_t* const m = R.m.data();
     const uint8_t* const sh = R.sh.data();
@@ -1954,7 +1904,7 @@ GourdonTerms gourdon_terms(T N, uint64_t y, const Counter& C, const std::vector<
 #define AC_SEG_WORDS_SET 512
 #endif
 constexpr uint64_t AC_SEG_WORDS = AC_SEG_WORDS_SET;
-static_assert(!AC_PI_PAIRS || AC_SEG_WORDS * 64 < 65536, "PiPairs counts a segment's primes in 16 bits");
+static_assert(AC_SEG_WORDS * 64 < 65536, "PiPairs counts a segment's primes in 16 bits");
 
 struct AcStats {
     uint64_t c_primes = 0, a_primes = 0;
@@ -2050,11 +2000,9 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
     const unsigned workers = static_cast<unsigned>(std::min<uint64_t>(std::max(1u, threads), std::max<uint64_t>(1, tasks)));
     std::vector<T> sums(workers, 0);
     std::vector<uint64_t> reads(workers, 0), reads3(workers, 0);
-    const bool v32 = end - 1 <= UINT32_MAX;
     auto work = [&](unsigned w) {
         T sum = 0;
         uint64_t nr = 0, nr3 = 0;
-        PiSeg seg;
         PiPairs pairs;
         for (uint64_t t; (t = next.fetch_add(1, std::memory_order_relaxed)) < tasks;) {
             if (t < n1) { // C's leaves p q r of one p: -(pi(v) - b + 2)
@@ -2073,12 +2021,7 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
             }
             const uint64_t low = (t - n1) * SEG, high = std::min(end, low + SEG);
             const bool by_seg = AC_PI_SEG && low > 0; // the first segment's v < 7 need upto's own count
-            if (by_seg) {
-                if constexpr (AC_PI_PAIRS)
-                    pairs.build(C, low, high);
-                else
-                    seg.build(C, low, high);
-            }
+            if (by_seg) pairs.build(C, low, high);
             auto visit = [&](const Prime& e) {
                 if (e.vmax < low || e.vmin >= high) return;
                 const uint64_t X = e.X;
@@ -2089,9 +2032,7 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
                     if (lo >= hi) continue;
                     uint64_t s;
                     if (by_seg && X < (uint64_t{1} << RECIP_BITS) && hi <= R.size())
-                        s = AC_PI_PAIRS ? sum_pi_pairs(pairs, R, X, lo, hi)
-                            : v32       ? sum_pi_seg<true>(seg, R, X, lo, hi)
-                                        : sum_pi_seg<false>(seg, R, X, lo, hi);
+                        s = sum_pi_pairs(pairs, R, X, lo, hi);
                     else
                         s = sum_pi_quot(C, R, X, lo, hi);
                     sum += T(e.r[r].w) * s;

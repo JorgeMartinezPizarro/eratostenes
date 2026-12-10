@@ -2744,7 +2744,7 @@ The gap barely closes in the range HKM can run (1e15 would need ~16 GB at tradeo
 O(sqrt(N) log N (loglog N)^(3/2)) against O(N^(2/3) / log^2 N), meet near e^95 ~ 1e41 without
 constants. Not a path for `count`'s range (up to 1e16-1e20).
 
-### A + C: pi(v) from a table per segment (kept, `AC_PI_SEG`, 2026-12-10)
+### A + C: pi(v) from a table per segment (kept, `AC_PI_SEG`, 2026-12-10; replaced 2026-12-11)
 
 A+C is 8.25e9 reads of pi(N / (p q)) at 1e18, as many as primecount's (A does not depend on y), at
 7.8 cycles per read against its 5.1 (1 thread: 14.66 s against 9.55 s). Each read was 22 uops, four
@@ -2753,7 +2753,8 @@ on port 1: the reciprocal's 128-bit multiply, a second one for v / 30, an `imul`
 numbers), each segment now builds, per turn of the wheel, the primes from its start to the turn with
 the turn's byte in the low 8 bits (16 KiB), and pi(v) is that entry plus a 256 x 30 table read: no
 popcount, v / 30 on 32 bits. A+C -25.5 / -29.7%, total -9.5 / -12.5% at 1e17 / 1e18; A+C 1.86 s
-against primecount's 1.64 s at the same alpha.
+against primecount's 1.64 s at the same alpha. Replaced by a table per pair of numbers
+([entry](#a--c-piv-from-a-table-per-pair-of-numbers-kept-ac_pi_seg-2026-12-11)).
 
 ### The cut toward sqrt(N): sieving up to N^(1/2) instead of ~N^(2/3) (measured, 2026-12-10)
 
@@ -2794,6 +2795,36 @@ REPS 4 under `conventiladores` on the Macs); pi(N) checked against primecount up
 The dev PC's 1e17 runs in that round were disturbed (HEAD 2.75 s against its usual 1.86 s); its
 cycles went -12.5 / -13.9 / -14.2% at 1e17 / 1e18 / 1e19. The Mac 2010 gains the most in A+C
 and the least in D.
+
+### A + C: pi(v) from a table per pair of numbers (kept, `AC_PI_SEG`, 2026-12-11)
+
+The table per turn above still cost each read v / 30, v mod 30 and two dependent loads (the turn's
+entry, then the 256 x 30 table by its byte): ~6 cycles per read at 1e17, sum_pi_seg 30% of a
+one-thread run. The table per pair of numbers holds u[i] = the primes in [low, low + 2i], 16 bits
+each: an even v is no prime, so pi(low + d) = pi(low - 1) + u[(d + 1) / 2] for d even or odd, and a
+read is the reciprocal's multiply and shift, a subtract, a shift and one load. The segment's table
+is 120 KiB at 512 count words (out of L1d), built from the index's bytes by a 256 x 16 table. A+C
+wall against the per-turn table at 512 words, by segment size in count words (240 numbers each),
+interleaved medians (dev PC REPS 3, laptops REPS 4, the Macs under `conventiladores`):
+
+| machine | N | 256 words (60 KiB) | 512 (120 KiB) | 768 (180 KiB) | total at 512 |
+|---|---|---:|---:|---:|---:|
+| i5-11400F (WSL) | 1e17 | -46.1% | -49.3 / -50.2% | -46.7% | -15.1 / -17.4% |
+| i5-11400F (WSL) | 1e18 | -46.2% | -49.0 / -48.2% | -47.2% | -17.0 / -18.1% |
+| i5-1235U | 1e17 | -31.3% | -37.5% | -37.6% | -14.8% |
+| i5-1235U | 1e18 | -29.6% | -31.1% | -32.0% | -9.2% |
+| i7-4770HQ (Mac 2015) | 1e16 | -47.1% | -45.3% | -42.2% | -13.0% |
+| i7-4770HQ (Mac 2015) | 1e17 | -46.7% | -45.3% | -40.6% | -14.0% |
+| i7-620M (Mac 2010) | 1e16 | -48.2% | -47.9% | -46.0% | -14.7% |
+| i7-620M (Mac 2010) | 1e17 | -47.4% | -47.5% | -45.4% | -16.5% |
+
+(The dev PC's two figures at 512 are two rounds.) On the dev PC 64 and 128 words (15 and 30 KiB,
+inside L1d) gave -34.3 / -41.4% at 1e17 and -29.6 / -41.2% at 1e18, and 1016 words -44.6 / -44.0%:
+the reads miss L1 at 512 and still win, since every segment pays its own setup (two `upto` per
+prime with leaves there, the visit of every C prime). 512 stays the default (the Mac 2015 is 2%
+faster in A+C at 256, the 1235U 1% at 768). pi(N) matches primecount up to 1e19 and at 2e19 (the
+128-bit path); the per-turn table and its toggle are gone, `AC_PI_SEG=0` reads every pi(v) by
+`upto`.
 
 ## Open threads
 
