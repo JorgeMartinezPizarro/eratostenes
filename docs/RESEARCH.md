@@ -3144,6 +3144,42 @@ seconds):
 | 1e17 | 0.223 | 0.544 | 0.908 | 0.398 | 0.588 | 1.123 | 0.81 |
 | 1e18 | 0.942 | 2.142 | 3.529 | 1.598 | 2.157 | 4.219 | 0.84 |
 | 1e19 | 4.068 | 8.287 | 13.96 | 7.316 | 8.403 | 17.51 | 0.80 |
+| 1e20 | 18.12 | 38.25 | 62.35 | 31.12 | 32.04 | 70.08 | 0.89 |
+
+(1e20: mean of 2.)
+
+At 1e20 count's D falls behind (1.19x; x4.6 from 1e19 against primecount's x3.8): see Open
+threads.
+
+### D by AVX2 vectors: the gathering and the crossing kept, the walk not (2026-12-12)
+
+The same three forms without vpopcntq (`LMO_V256_ON`: AVX2, no AVX-512 VPOPCNTDQ): popcounts by
+bytes from a 4-bit table (two pshufb), summed by psadbw; the gathering 8 entries of lm a vector,
+the qualifying ones packed by vpermd with indices from a 256-entry table (highest lane first, so
+no reversal), the tier's byte bit-reversed by another; the crossing 4 words a vector, the removed
+bits counted by bytes per block (16 passes of 8 at most: `LMO_BLOCK_WORDS` <= 64). The walk's
+byte counts are summed to 64-bit lanes once per step (a lane can take a word from every step).
+
+D, medians of 4-6 against the scalar paths (all threads unless noted; 1e16-1e17 on the Mac,
+1e17-1e18 on the 1235U, 1e16-1e18 on the dev PC built `-mno-avx512f`):
+
+| variant | Mac 2015 (Haswell) | i5-1235U | 1235U P-core, 1 thread | 1235U E-core, 1 thread | dev PC, AVX2 |
+|---|---:|---:|---:|---:|---:|
+| walk | +1.8..+2.2% | +0.6..+0.8% | -8.3% | +3.2% | |
+| gathering | -3.2..-4.1% | -2.3..-3.2% | -4.7% | -4.5% | |
+| crossing below 512 | -2.5..-3.5% | +1.6..+1.8% | -1.3% | +0.9% | |
+| all three, crossing below 512 | -4.2..-4.9% | -1.1..-1.2% | -14.1% | -0.2% | -7.7..-8.8% |
+| gathering, crossing below 128 | -6.0..-7.2% | -3.1..-3.3% | -5.9% | -3.9% | |
+| gathering, crossing below 256 | **-7.2..-8.4%** | **-3.8%** | -7.3% | -4.7% | -4.5..-7.2% |
+| all three, crossing below 256 | | | | | -8.9..-9.5% |
+
+The Mac at 192 and 384 within 0.2-0.9% of 256; at 1024 D +0.7..+6.0% against no vectors. The walk wins where the core
+has two shuffle ports at full width (Golden Cove, the dev PC's Cypress Cove) and loses on Haswell
+(one) and Gracemont (128-bit halves); AVX2-only cores without AVX-512 are Haswell to Comet Lake
+and the hybrids, so the AVX2 default is the gathering and the crossing below 256, the walk off
+(`-DLMO_VWALK_SET=1` builds it). Checks as above for the four forms (AVX-512, AVX2, AVX2 by
+`NO_VPOPCNT`, scalar by `-mno-avx512f -DNO_AVX2_D`); the Mac 2010 and the i5-3470 (no AVX2) keep
+the scalar paths.
 
 ## Open threads
 
@@ -3184,12 +3220,14 @@ Where the time still goes, and what nothing measured so far has fixed:
   server and the laptops, not on the dev PC, which short A/B windows can
   confuse with a code effect
   ([entry](#two-power-regimes-on-every-machine-burst-and-sustained-open-2026-10-04)).
-- **count's D without vpopcntq**: the vector walk, gathering and mask crossing run only with
-  AVX-512 VPOPCNTDQ (D -19..-25% on the dev PC); the AVX2 machines (Haswell, Alder Lake, Arrow
-  Lake, the i5-13500) keep the scalar paths, D -3..-5%
-  ([entry](#d-by-vectors-on-avx-512-the-walk-the-gathering-and-the-small-primes-crossing-kept-2026-12-12)).
-  AVX2 forms (popcount by pshufb, packing by a permutation table) are untried; 256-bit forms
-  lost on the Gracemont E-cores before.
+- **count's D at 1e20**: 38.2 s against primecount's 32.0 s (native Windows, dev PC), while
+  level at 1e19 (8.29 against 8.40 s); A + C keeps the total at 0.89x. Unmeasured where the
+  extra growth goes (the ~440 MB mu/lpf table against primecount's 16-bit mod-210 one, 2.3x fewer
+  bytes, is a suspect that was null at 1e17-1e18).
+- **count's D on AVX2**: the walk by vectors wins on Golden Cove P-cores (-8%) and loses on the
+  E-cores and Haswell, so it is off there
+  ([entry](#d-by-avx2-vectors-the-gathering-and-the-crossing-kept-the-walk-not-2026-12-12));
+  the user's i5-13500 and Core Ultra 7 255HX (hybrids) are unmeasured with it.
 - **One AMD, no ARM**: Zen 4c only
   ([entry](#first-amd-zen-4c-the-lead-is-the-smt-siblings-measured-2026-12-06)); no ARM machine
   has been measured.

@@ -882,7 +882,8 @@ constexpr bool LMO_UNROLL = LMO_UNROLL_SET;
 #endif
 constexpr uint64_t LMO_POPC_GROUP = LMO_POPC_GROUP_SET; // 1: a word at a time
 static_assert(LMO_POPC_GROUP >= 1 && LMO_POPC_GROUP <= 8, "the segment's words are padded by 7");
-// AVX-512's vpopcntq (NO_VPOPCNT builds the scalar path on such a machine).
+// AVX-512's vpopcntq (NO_VPOPCNT builds without it: D's AVX2 forms below, or
+// with NO_AVX2_D too its scalar ones).
 #if defined(__AVX512VPOPCNTDQ__) && defined(__AVX512F__) && !defined(NO_VPOPCNT)
 #define LMO_VPOPCNT_ON 1
 #endif
@@ -926,17 +927,25 @@ inline uint64_t popcount_step(const uint64_t* w, uint64_t a, uint64_t b) {
 // that walks; LMO_VGATHER, the leaves gathered a candidate word at a time, its
 // 64 entries of lm in vectors, the qualifying ones packed (vpcompressd; with
 // AVX2 a permutation from a table); LMO_VCROSS, the masks below by vectors.
-// D -19..-25% at 1e15-1e19 with vpopcntq (i5-11400F).
+// D -19..-25% at 1e15-1e19 with vpopcntq (i5-11400F). With AVX2 the gathering
+// and the crossing: D -7..-8% on Haswell, -4% on the i5-1235U (P-core -7%,
+// E-core -5%); its walk only with vpopcntq, as AVX2's loses where shuffles
+// have one port (Haswell D +2%) or 128-bit halves (Gracemont +3%), and wins
+// on Golden Cove (-8%).
 #if !defined(LMO_VPOPCNT_ON) && defined(__AVX2__) && !defined(NO_AVX2_D)
 #define LMO_V256_ON 1
 #endif
-#if defined(LMO_VPOPCNT_ON)
+#if defined(LMO_VPOPCNT_ON) || defined(LMO_V256_ON)
 #define LMO_VEC_DEFAULT 1
 #else
 #define LMO_VEC_DEFAULT 0
 #endif
 #ifndef LMO_VWALK_SET
-#define LMO_VWALK_SET LMO_VEC_DEFAULT
+#if defined(LMO_VPOPCNT_ON)
+#define LMO_VWALK_SET 1
+#else
+#define LMO_VWALK_SET 0
+#endif
 #endif
 #ifndef LMO_VPRE_SET
 #define LMO_VPRE_SET LMO_VWALK_SET
@@ -963,11 +972,14 @@ static_assert(LMO_BLOCK_WORDS <= 64, "AVX2's byte counts hold a block of 64 word
 // mask repeats every q turns of 30, so every q words: mw[l][r] is the mask of
 // a word whose first turn is 8 r mod q, and consecutive words take
 // consecutive masks. 8 words a time by vectors with vpopcntq, up to 512 (256:
-// +2%, 1024: +2..+4% in D at 1e17-1e18); scalar up to 128 (64: +1..+2%, 256:
-// +1..+2% on the Macs).
+// +2%, 1024: +2..+4% in D at 1e17-1e18); with AVX2 up to 256 (128: +0.5..+1.3%,
+// 512: +1.3..+2.7% on Haswell); scalar up to 128 (64: +1..+2%, 256: +1..+2% on
+// the Macs).
 #ifndef LMO_MASK_Q_SET
-#if LMO_VCROSS_SET
+#if LMO_VCROSS_SET && defined(LMO_VPOPCNT_ON)
 #define LMO_MASK_Q_SET 512
+#elif LMO_VCROSS_SET
+#define LMO_MASK_Q_SET 256
 #else
 #define LMO_MASK_Q_SET 128
 #endif
