@@ -3056,6 +3056,95 @@ pi(N/p) pays its own phi, ~(N/p)^(2/3), and the sum over the ~pi(sqrt N) values 
 the sieve pass pays the range (sqrt(N), N/y] once for all of them. Memory stays at sqrt(N), time
 does not: at this slope 1e20 would take ~2e6 s on one thread.
 
+### D against primecount 9.1 after 23f495a: where the gap was not (measured, 2026-12-12)
+
+Term by term (WSL, dev PC, same alpha, 12 threads) count's D was 17-23% behind primecount's at
+1e17-1e19 (0.755 / 2.84 / 10.9 s against 0.630 / 2.37 / 8.89 s), with A + C and B well ahead. D
+alone at 1, 6 and 12 threads looked like worse scaling (1e18: 4.60x from 1 to 6 threads against
+4.97x), but in user cycles both grow alike from 1 to 6 threads (count's `phi_lmo` 73.9 -> 91.3 G,
++23.5%; primecount's `D_thread` + `cross_off_count` + `D_hyperbola` 68.9 -> 84.9 G, +23.2%), and
+SMT adds 1.48x to both: the gap is cycles per thread, ~+10-14%. Timers inside D (1e17-1e18, 1 to 12
+threads): the setup and tiers 10-27 ms at 12 threads, the hyperbola's E 6% of D in parallel, the sieve's workers
+within 1% of each other. Nor the mu/lpf table's traffic: each level reads its own stretch of it (370
+M candidates in 15.6 M bitmap words at 1e17, ~5 GB streamed; primecount's 16-bit mod-210 table is
+2.3x fewer bytes per number), yet a 16-bit copy for D (|e| clamped, q < 32767) changed nothing (1e17
+/ 1e18 D 0.712 / 2.653 s against 0.710 / 2.645). What was left: 0.55 branch misses per leaf (332 M
+leaves at 1e17), a third of them in the count walk, and ~10 instructions per candidate in the
+gathering.
+
+### D by vectors on AVX-512: the walk, the gathering and the small primes' crossing (kept, 2026-12-12)
+
+Three changes, all with vpopcntq (`LMO_VPOPCNT_ON`; the AVX2 machines keep the scalar paths):
+
+- **The walk forward only, counted into a vector** (`LMO_VWALK`). The words a leaf's step passes
+  are added up by lanes in a vector V that no leaf reduces: 8 words a load, the last one masked
+  (a step of 0 is a load of 0 lanes); the batch adds each leaf's V into a sum of all and a sum of
+  the negative ones, and reduces the two once (sum of all minus twice the negatives). No shorter
+  side, no `popcount_step` branch, no per-leaf reduction; only steps of 8 words or more loop. D
+  -6.8 / -9.4% at 1e17 / 1e18 (0.769 -> 0.717, 2.956 -> 2.678 s); branch misses 0.275 -> 0.236 G
+  at 1e17, one thread. 128-word blocks with it: the same.
+- **The block change from prefix sums** (`LMO_VPRE`): the counters' prefix sums, 16 a vector by
+  4 shifted adds, once per level and segment that walks; the block change is then a load and a
+  masked move. Scalar prefix sums cost 3 G instructions at 1e17 and won nothing; by vectors, misses
+  0.236 -> 0.194 G for +1.6 G instructions, D -0.7..-2.0% at 1e17-1e19 (two rounds).
+- **The leaves gathered a word at a time** (`LMO_VGATHER`): a candidate word's 64 entries of lm in
+  4 vectors, reversed to k down, |e| > q under the tier's bits, n and e packed by vpcompressd (in
+  registers, then stored whole) into batches of 64 to 127. 20 candidates a word at 1e17 had taken
+  ~10 instructions each. D a further -7 / -6% (0.710 -> 0.661, 2.656 -> 2.493 s); instructions -7%.
+- **The primes below 512 crossed off by masks, 8 words a load** (`LMO_MASK_Q`): the masks of
+  q's multiples kept in word order (mw[r] for the word whose first turn is 8 r mod q, consecutive
+  words, consecutive masks, padded by 7 for the loads that wrap), andnot into the segment, the bits
+  removed counted by vpopcntq per block. 4096 words a segment cost ~1000 cycles whatever q, where
+  q's ~2^18 / q multiples one by one cost ~10 instructions each (64-512) and the words one at a time
+  ~7 (below 64). Thresholds, D against none: 256 -8.9 / -8.0%, 512 -10.6 / -9.7%, 1024 -7.0 /
+  -7.7% at 1e17 / 1e18; instructions 75.7 -> 66.9 G at 1e17, one thread.
+
+WSL, dev PC, 12 threads, interleaved medians of 5 against 23f495a (checks: ./count at 625..3.1e16,
+-t 1, --lmo and the default at 100..1e14, --int128, --seg 1..1024, primecount 1e17..2e19; the same
+for the scalar build, `NO_VPOPCNT`):
+
+| N | total | D | cycles | instructions |
+|---|---:|---:|---:|---:|
+| 1e15 | -12.9% (0.074 s) | -21.8% | -22.0% | -26.6% |
+| 1e16 | -17.5% (0.246 s) | -25.6% | -19.7% | -23.0% |
+| 1e17 | -16.4% (0.935 s) | -24.5% (0.572 s) | -17.5% | -20.5% |
+| 1e18 | -15.7% (3.574 s) | -23.5% (2.167 s) | -16.3% | -18.6% |
+| 1e19 | -14.2% (14.15 s) | -21.9% (8.41 s) | -14.7% | -16.8% |
+
+D now runs ahead of primecount's on the dev PC (0.572 / 2.167 s against 0.631 / 2.34 s at 1e17 /
+1e18), and the totals are 0.80x at 1e18 (3.57 against 4.46 s) and 0.78x at 1e19 (14.15 against
+18.05 s).
+
+### D: the small primes' masks in word order, scalar, up to 128 (kept, 2026-12-12)
+
+The scalar loop over the masks moved its index per word (add, compare, cmov: a 2-3 cycle chain per
+word); in word order it moves once per 8 words, and the masks reach the primes below 128 instead
+of 64. D against the old loop, medians of 4-6 (1e16-1e18):
+
+| machine | masks below 64 | below 128 | 192 / 256 against 128 |
+|---|---:|---:|---:|
+| i5-11400F, `NO_VPOPCNT` (1e17 / 1e18) | -1.4 / -1.6% | -2.2 / -2.4% | |
+| i5-1235U | -1.9..-3.0% | -4.3..-5.5% | -0.9..-0.4% / -0.7..-0.1% |
+| Mac 2015 (i7-4770HQ) | -2.0..-2.2% | -3.2..-3.7% | +0.3..+0.7% / +1.1..+1.9% |
+| Mac 2010 (i7-620M) | -1.6..-2.8% | -1.8..-3.3% | +0.3% / +1.6..+2.2% |
+
+The final tree against 23f495a on the scalar machines (all threads, medians of 4-6, checks ok):
+
+| machine | N | total | D |
+|---|---|---:|---:|
+| i5-1235U | 1e16 / 1e17 / 1e18 | -2.2 / -3.6 / -2.5% | -4.4 / -5.0 / -3.7% |
+| Mac 2015 | 1e15 / 1e16 / 1e17 | -3.4 / -3.1 / -2.6% | -5.0 / -4.3 / -3.6% |
+| Mac 2010 | 1e15 / 1e16 / 1e17 | -2.3 / -2.8 / -1.6% | -3.9 / -3.9 / -2.7% |
+
+Native Windows on the dev PC (static build, MSYS2's primecount 9.1, same alpha, medians of 3,
+seconds):
+
+| N | count A + C | count D | count total | primecount A + C | primecount D | primecount total | ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1e17 | 0.223 | 0.544 | 0.908 | 0.398 | 0.588 | 1.123 | 0.81 |
+| 1e18 | 0.942 | 2.142 | 3.529 | 1.598 | 2.157 | 4.219 | 0.84 |
+| 1e19 | 4.068 | 8.287 | 13.96 | 7.316 | 8.403 | 17.51 | 0.80 |
+
 ## Open threads
 
 Where the time still goes, and what nothing measured so far has fixed:
@@ -3095,6 +3184,12 @@ Where the time still goes, and what nothing measured so far has fixed:
   server and the laptops, not on the dev PC, which short A/B windows can
   confuse with a code effect
   ([entry](#two-power-regimes-on-every-machine-burst-and-sustained-open-2026-10-04)).
+- **count's D without vpopcntq**: the vector walk, gathering and mask crossing run only with
+  AVX-512 VPOPCNTDQ (D -19..-25% on the dev PC); the AVX2 machines (Haswell, Alder Lake, Arrow
+  Lake, the i5-13500) keep the scalar paths, D -3..-5%
+  ([entry](#d-by-vectors-on-avx-512-the-walk-the-gathering-and-the-small-primes-crossing-kept-2026-12-12)).
+  AVX2 forms (popcount by pshufb, packing by a permutation table) are untried; 256-bit forms
+  lost on the Gracemont E-cores before.
 - **One AMD, no ARM**: Zen 4c only
   ([entry](#first-amd-zen-4c-the-lead-is-the-smt-siblings-measured-2026-12-06)); no ARM machine
   has been measured.
