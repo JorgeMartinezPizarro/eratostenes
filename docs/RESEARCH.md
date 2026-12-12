@@ -3181,6 +3181,84 @@ and the hybrids, so the AVX2 default is the gathering and the crossing below 256
 `NO_VPOPCNT`, scalar by `-mno-avx512f -DNO_AVX2_D`); the Mac 2010 and the i5-3470 (no AVX2) keep
 the scalar paths.
 
+### D's segments grow along the sieve, up to a quarter of the L2; 32 KiB where cores share an L2 (kept, 2026-12-12)
+
+At 1e20 D was 1.19x primecount's (native Windows, dev PC) while level at 1e19. From 1e19 to 1e20
+(WSL, 12 threads, same alpha) D grew x4.26 against primecount's x3.75. The hard leaves grew x3.5
+and the segments x3.7, but the level-segment pairs grew x5.8 (1.63e8 -> 9.42e8, from rdtsc timers
+per phase): every level visited in every segment pays its crossing setup, its walk start and its
+counters' prefix sums, and the levels grow with y. primecount's D segments are 128 KiB
+(`L1_CACHE_SIZE` in `primecount-config.hpp`), ours were 32. `--seg` on the dev PC, D medians:
+
+| N | 32 KiB | 64 KiB | 128 KiB | 256 KiB |
+|---|---:|---:|---:|---:|
+| 1e14 | **0.016** | 0.021 | 0.027 | |
+| 1e15 | **0.043** | 0.055 | 0.070 | |
+| 1e16 | 0.149 | **0.144** | 0.195 | |
+| 1e17 | 0.570 | 0.555 | **0.546** | |
+| 1e18 | 2.165 | 2.081 | **2.037** | 2.061 |
+| 1e19 | 8.402 | 8.021 | **7.813** | 7.907 |
+| 1e20 (mean of 2) | 37.49 | 35.90 | **35.13** | 35.42 |
+
+Large segments lose low down, so the segments now grow with the chunks: a chunk whose length reaches g segments of 32 KiB (g a power
+of 2) is sieved g at a time as one of g x 32 KiB, its length rounded down to a multiple of g, up
+to a quarter of cpu0's L2 between 32 and 128 KiB (`LMO_SEG_MAX_KIB_SET` overrides; `--seg` fixes
+one size as before). Against 32 KiB fixed, D medians of 4-6:
+
+| machine | 1e15 | 1e16 | 1e17 | 1e18 | 1e19 | 1e20 |
+|---|---:|---:|---:|---:|---:|---:|
+| dev PC, up to 128 KiB | -2.3% | -3.4% | -4.4% | -6.2% | -7.6% | -6.9% |
+| dev PC, up to 64 KiB | -2.3% | -3.4% | -4.0% | -4.3% | -5.1% | |
+| Mac 2015, up to 64 KiB | -0.6% | -1.6% | -1.6% | | | |
+| Mac 2015, up to 128 KiB | -0.6% | -0.9% | -1.5% | | | |
+| Mac 2010, up to 64 KiB | +0.5% | -0.4% | -0.2% | | | |
+| Mac 2010, up to 128 KiB | +1.6% | +1.4% | +0.3% | | | |
+| i5-1235U, up to 128 KiB | | +11.8% | +10.8% | +8.7% | | |
+| i5-1235U, up to 64 KiB | | +10.1% | +8.7% | +7.3% | | |
+
+The 1235U loses with all threads, while one thread alone ties on an E-core and wins on a P-core
+(1e17, `--seg` 32 / 64 / 128: P 4.566 / 4.520 / 4.494 s, E 8.123 / 8.114 / 8.142 s). Pinned at 1e17
+(32 fixed / up to 64 / up to 128): one E-core cluster, 4 threads, 2.077 / 2.470 / 2.600 s (+19%,
++25%); both clusters, 8 threads, 1.044 / 1.244 / 1.312 s; the P-cores, 4 threads, 2.140 / 2.092 /
+2.063 s (-2.2%, -3.6%). Four cores sieving segments out of L1 on one shared L2 saturate it. So the
+cap is 32 KiB when some L2 has more logical CPUs on it than its L1d has (an E-core cluster): the
+hybrids (1235U, i5-13500, 255HX) keep D as before.
+
+Native Windows, dev PC, 1e20, same alpha (mean of 2): D 35.62 s (was 38.25), total 60.46 s against
+primecount's 32.20 and 70.17 s: D 1.11x, total 0.86x (was 1.19x and 0.89x). Checked (`check_ab`,
+-t 1 / 3, --int128, --lmo, --seg 1..1024, primecount at 1e17-1e20) with the default, the scalar
+paths, and caps of 256 and 1024 KiB (g up to 32).
+
+### D past 2^64: the narrow walk at the levels with N / p below 2^63 (kept, 2026-12-12)
+
+With the growing segments, D's phases by rdtsc timers summed over the workers (WSL, dev PC, 12
+threads, same alpha), 1e19 -> 1e20: the walk 126 -> 625 Gcycles (x4.95), the crossing 63 -> 262
+(x4.2), the hyperbola's events 32 -> 139 (x4.3), its sums before the workers 0.68 -> 2.92 s; the
+leaves x3.5. Per leaf the walk went from 30 to 42 cycles: past 2^64 (`WIDE<T>`) every leaf took
+one divq of a 128-bit N / p, one at a time on the divider, with n in 64 bits and no gathering by
+vectors. Yet at 1e20 every level's N / p is below 2^63 from p = 11 on, y = 4.1e8 fits 31 bits and
+the leaves' v stay below 2^52: what the fast path below 2^64 needs. The walk is now a lambda
+instantiated twice, narrow (n in 32 bits, `leaf_bits`, the gathering) and wide; past 2^64 each
+level takes the narrow one when N / p < 2^63, y <= 2^31 - 1 and the sieve's top < 2^52.
+
+| machine (D's paths) | N | D before | D after | change | total |
+|---|---|---:|---:|---:|---:|
+| dev PC (AVX-512), WSL | 2e19 | 13.78 s | 12.07 s | -12.4% | -7.5% |
+| dev PC (AVX-512), WSL | 1e20 | 34.92 s | 30.90 s | -11.5% | -7.4% |
+| Mac 2015 (AVX2) | 2e19 | 52.72 s | 47.20 s | -10.5% | -6.8% |
+| i5-1235U (AVX2), 12 threads | 2e19 | 20.97 s | 20.82 s | -0.7% | -0.5% |
+| Mac 2010 (scalar) | 2e19 | 134.40 s | 132.48 s | -1.4% | -0.9% |
+
+(Means of 2-3; the 1235U's first run, old at 18.4 s in its power burst, left out.) Why the
+1235U barely moves is unmeasured (its 28 W limit; Golden Cove's divider). Below 2^64
+nothing changes (the narrow walk was the only one). Checked as the growing segments, plus
+`--int128` against primecount at 1e17-1e19 (the wide instantiation with narrow levels) for the
+AVX-512, AVX2 and scalar forms, and `--int128` against the old binary on the fleet.
+
+Native Windows, dev PC, 1e20, same alpha (mean of 2): D 30.47 s against primecount's 32.18 s,
+total 55.68 s against 70.36 s: D 0.95x, total 0.79x (1.11x and 0.86x with the growing segments
+alone, 1.19x and 0.89x before them).
+
 ## Open threads
 
 Where the time still goes, and what nothing measured so far has fixed:
@@ -3220,10 +3298,17 @@ Where the time still goes, and what nothing measured so far has fixed:
   server and the laptops, not on the dev PC, which short A/B windows can
   confuse with a code effect
   ([entry](#two-power-regimes-on-every-machine-burst-and-sustained-open-2026-10-04)).
-- **count's D at 1e20**: 38.2 s against primecount's 32.0 s (native Windows, dev PC), while
-  level at 1e19 (8.29 against 8.40 s); A + C keeps the total at 0.89x. Unmeasured where the
-  extra growth goes (the ~440 MB mu/lpf table against primecount's 16-bit mod-210 one, 2.3x fewer
-  bytes, is a suspect that was null at 1e17-1e18).
+- **count's D past 2^64**: ahead of primecount's at 1e20 (0.95x, native Windows, dev PC) with the
+  growing segments and the narrow walk
+  ([entry](#d-past-264-the-narrow-walk-at-the-levels-with-n--p-below-263-kept-2026-12-12)). Still
+  wide: the levels with N / p >= 2^63 (p < 108 at 1e21) and every level once y passes 2^31 - 1
+  (the default alpha does from ~5e21); the hyperbola's sums before the workers grew 0.68 ->
+  2.92 s from 1e19 to 1e20 (WSL). On the hybrids D keeps 32 KiB segments everywhere; choosing per
+  chunk by the CPU it runs on would give their P-cores the -3.6%
+  ([entry](#ds-segments-grow-along-the-sieve-up-to-a-quarter-of-the-l2-32-kib-where-cores-share-an-l2-kept-2026-12-12)).
+- **count at 1e15-1e16 on the 20-thread hybrids**: the i5-13500 (Linux) and the 255HX (Windows),
+  b517c00, are 1.28x primecount at 1e15 (12-18 ms behind) and 1.05-1.13x at 1e16, level from 1e17
+  to 1e20 (0.93-1.01x); the dev PC wins there. Unmeasured where the milliseconds go.
 - **count's D on AVX2**: the walk by vectors wins on Golden Cove P-cores (-8%) and loses on the
   E-cores and Haswell, so it is off there
   ([entry](#d-by-avx2-vectors-the-gathering-and-the-crossing-kept-the-walk-not-2026-12-12));
