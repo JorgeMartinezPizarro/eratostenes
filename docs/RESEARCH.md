@@ -2824,7 +2824,237 @@ the reads miss L1 at 512 and still win, since every segment pays its own setup (
 prime with leaves there, the visit of every C prime). 512 stays the default (the Mac 2015 is 2%
 faster in A+C at 256, the 1235U 1% at 768). pi(N) matches primecount up to 1e19 and at 2e19 (the
 128-bit path); the per-turn table and its toggle are gone, `AC_PI_SEG=0` reads every pi(v) by
-`upto`.
+`upto`. Against primecount 9.1 `--AC` at the same alpha on the dev PC (2 runs each): 1e17 1.30 s
+against 2.26-2.43 s on one thread, 0.22 s against 0.41 s on 12; 1e18 5.66-6.00 s against 9.88-9.91 s
+on one, 0.99 s against 1.73 s on 12 (0.54-0.59x).
+
+### count against primecount 9.1, term by term (measured, 2026-12-11)
+
+Dev PC, WSL, 12 threads, the same alpha, one run each (primecount's `-s` times; its D builds its
+factor table inside, so ours is shown with the mu/lpf table):
+
+| term | 1e17 count | 1e17 primecount | 1e18 count | 1e18 primecount |
+|---|---:|---:|---:|---:|
+| A+C | 0.248 s | 0.423 s | 0.985 s | 1.722 s |
+| B | 0.096 s | 0.128 s | 0.332 s | 0.463 s |
+| D + mu/lpf table | 0.804 + 0.054 s | 0.667 s | 3.008 + 0.132 s | 2.448 s |
+| total | 1.247 s | 1.226 s | 4.557 s | 4.656 s |
+
+Our A+C holds 5.6e12 (1e17) of what primecount counts in D (the two differ by exactly that). D alone
+at 1e17 on one thread (ours: the run's `perf stat` counts times phi_lmo's share of each event's
+samples): 21.5 G cycles, 58.8 G instructions, 4.91 G branches, 0.22 G branch misses; primecount's
+whole `--D` run 19.6 G, 59.4 G, 4.95 G and 0.11 G. The same work, and the cycles we lose are the
+0.11 G extra misses (~18 cycles each). WSL has no precise (PEBS) sampling to place them.
+
+The fleet's primecount is older (8.1 on the i5-1235U, 7.16 on the Macs, other splits): only the dev
+PC's 9.1 compares.
+
+### count: alpha around the default (measured, default kept, 2026-12-11)
+
+With A+C and B now well ahead of primecount's and D behind, the best alpha could have moved. Dev PC,
+12 threads, medians of 3 interleaved rounds, total wall by alpha as a factor of the default:
+
+| N | 0.6 | 0.75 | 0.9 | 1.0 | 1.15 | 1.3 |
+|---|---:|---:|---:|---:|---:|---:|
+| 1e16 | 361 ms | 345 | 343 | 350 | 341 | 339 |
+| 1e17 | 1294 ms | 1240 | 1221 | 1219 | 1230 | 1231 |
+| 1e18 | 4865 ms | 4675 | 4603 | 4598 | 4571 | 4559 |
+
+Flat from 0.9 to 1.3 (D itself moves under 1%); the default stays.
+
+### D: the counter block on the machines without AVX-512 (measured, default kept, 2026-12-11)
+
+primecount sizes its counters by the segment's height (sqrt(sqrt(low)) times a constant: 16-32 words
+with POPCNT, 128 with AVX-512). D against 64-word blocks, interleaved medians (REPS 3):
+
+| machine | N | 16 words | 32 | 128 |
+|---|---|---:|---:|---:|
+| i5-1235U | 1e18 | +0.1% | -0.05% | +2.2% |
+| i7-4770HQ (Mac 2015) | 1e16 / 1e17 | +0.2 / -0.6% | +0.2 / -0.7% | +2.8 / +3.2% |
+| i7-620M (Mac 2010) | 1e16 / 1e17 | +0.1 / -0.7% | +0.5 / 0.0% | +2.0 / +3.0% |
+
+(The 1235U's 1e17 round moved A+C, which the block does not touch, by 14%: discarded.) Flat from 16
+to 64 words, 128 loses: a block by the segment's height has nothing to gain here, and it was not
+tried.
+
+### mu/lpf table: its pages first touched by the threads that fill it (kept, 2026-12-11)
+
+`mu_lpf_table` zeroed its y + 1 entries in one thread before the blocks filled them in parallel: 216
+MB at 1e18, page faults included. Now the vector starts uninitialized (`NoInitAlloc`) and every block
+writes all its entries. Table 0.045 -> 0.025 s at 1e17, 0.131 -> 0.067 s at 1e18 (dev PC, WSL, 12
+threads); total, medians of 5: 1e16 -3.0%, 1e17 -2.1%, 1e18 -1.4%. Native Linux gains less (page
+faults cost less there): i5-1235U -1.2 / -0.6 / -1.4% at 1e16 / 1e17 / 1e18, Mac 2015 -0.4..0.0%.
+With it the dev PC's totals pass primecount's: 1.194 s against 1.226 s at 1e17, 4.497 s against
+4.656 s at 1e18.
+
+### D: the scalar popcount by groups of 4 words, on the hybrids only (kept, 2026-12-11)
+
+Precise branch-miss samples (`br_misp_retired.all_branches`, PEBS; WSL has none) of D at 1e17 on
+one P-core of the i5-1235U, by source line of phi_lmo: the exit of `popcount_words`' word loop (the
+spans run 1 to 32 words) 46% of them; the block change of the walk 15% and the choice of the block's
+side 8%; `popcount_step`'s branch to a longer step 12%; the exit of the crossing's block-run loop
+(64 <= q < 512) 5%; `tiers_of` 4%.
+
+Without AVX-512 `popcount_words` now takes groups of LMO_POPC_GROUP words, the last one masked word
+by word (no branch for a span up to a group); the segment's words are padded by 7 for the reads past
+the end. Against a word at a time (g1, the old loop), interleaved medians (REPS 3-4):
+
+| machine | N | g4 D | g4 total | g8 D | g8 total |
+|---|---|---:|---:|---:|---:|
+| i5-1235U | 1e17 / 1e18 | -2.2 / -2.2% | -0.9 / -1.3% | -1.9 / -0.8% | -0.7 / -0.6% |
+| i7-4770HQ (Mac 2015) | 1e16 / 1e17 | +0.8 / +0.8% | +0.4 / +0.7% | +4.8 / +4.9% | +3.1 / +3.4% |
+| i7-620M (Mac 2010) | 1e16 / 1e17 | +0.7 / +0.8% | +0.3 / +0.9% | +2.8 / +3.5% | +1.8 / +2.6% |
+| i5-11400F, scalar build | 1e17 / 1e18 | +0.4 / +0.3% | +0.8 / +0.2% | +1.3 / +1.2% | +1.1 / +0.9% |
+
+One thread pinned at 1e16 on the 1235U, D: P-core 1.432 -> 1.367 s (-4.5%), E-core 2.430 -> 2.368 s
+(-2.6%). Groups of 4 are the default where `__AVXVNNI__` is defined (the hybrids, as with the
+vector leaves), a word at a time elsewhere; `-DLMO_POPC_GROUP_SET=n` overrides. The AVX-512 path
+(one masked 8-word load) is unchanged.
+
+### count against primecount 9.1 on native Windows (measured, 2026-12-11)
+
+The comparison above ran in WSL, whose primecount 9.1 is 4-6% slower than MSYS2's native package on
+the same PC; ours runs at the same speed in both. Native, default alpha each, 12 threads, process
+wall from PowerShell (median of 11 at 1e11-1e16, 3-5 at 1e17-1e18):
+
+| N | count (HEAD 28c1404) | count (this section's changes) | primecount | ratio now |
+|---|---:|---:|---:|---:|
+| 1e11 | 15.1 ms | 14.3 ms | 11.3 ms | 1.27 |
+| 1e12 | 19.4 ms | 17.2 ms | 13.4 ms | 1.28 |
+| 1e13 | 31.3 ms | 23.8 ms | 19.1 ms | 1.25 |
+| 1e14 | 55.6 ms | 43.7 ms | 35.7 ms | 1.22 |
+| 1e15 | 110.6 ms | 102.2 ms | 96.5 ms | 1.06 |
+| 1e16 | 340.8 ms | 332.8 ms | 322.8 ms | 1.03 |
+| 1e17 | 1216 ms | 1213 ms | 1181 ms | 1.03 |
+| 1e18 | 4505 ms | 4458 ms | 4390 ms | 1.02 |
+
+(1e17-1e18: before the A+C segments and the pool, which change nothing there.) An empty static
+program takes 7.4 ms to run from PowerShell, 9.3 ms if it starts one thread; `count 10` 10.1 ms,
+`primecount 10` 8.8 ms. At 1e14 on one thread at primecount's alpha (26.4) the two nearly tie (D
+104 against 90 ms, A+C 27 against 32 ms); with 12 threads A+C scaled 1.5x against primecount's 3.6x
+and D 3.6x against 6.9x.
+
+alpha, native, 12 threads, factors of the default: flat from 1.0 to 1.6 at 1e14-1e18, 2.0 and up
+lose (1e17: 1209, 1203, 1210, 1248, 1304, 1383 ms at 1.0, 1.3, 1.6, 2.0, 2.5, 3.0). primecount's
+own alpha is larger (26.4, 32.6, 40.5, 51.5, 67.1 at 1e14-1e18 against our 9.9, 17.6, 27.5, 39.6,
+53.9). By internal totals at 1e12-1e15 one thread prefers a larger alpha than twelve (1e12: 15 ms
+at alpha 8-16 against 23 ms at the default 1.1; 1e14: 151 ms at 16 against 163 at 9.9), twelve the
+default within 1-2 ms: not changed.
+
+### A + C: segments growing from 32 words (kept, 2026-12-11)
+
+Each A + C task is a segment of v (or the C1 leaves of one p). Timed task by task on one thread, the
+first two of 82 segments took 12.7 and 12.4 ms of 33 ms at 1e14, the first of 258 15.6 of 77.5 ms at
+1e15: the reads crowd the lowest v, at 1.6 ns each there against 0.6 ns later (their p_j are the
+largest, so the reciprocals' arrays are read far out of L1), and with 12 threads A + C could not go
+below its first segment. Now a segment spans at most 1/AC_GROWTH = 1/4 of the v before it, from
+AC_SEG_MIN_WORDS = 32 words (7,680 numbers) up to the 512 of before (`-DAC_GROWTH_SET=0`: all 512).
+Native Windows, 12 threads, A + C / total by internal times (medians of 7):
+
+| N | all 512 | 4, from 32 | 8, from 16 | 2, from 64 |
+|---|---:|---:|---:|---:|
+| 1e13 | 8 / 24 ms | 2 / 19 | 2 / 19 | 2 / 17 |
+| 1e14 | 18 / 51 | 6 / 40 | 6 / 39 | 6 / 40 |
+| 1e15 | 25 / 111 | 17 / 102 | 18 / 99 | 22 / 102 |
+| 1e16 | 62 / 330 | 60 / 331 | 60 / 327 | 65 / 331 |
+| 1e17 | 235 / 1169 | 236 / 1171 | 234 / 1170 | 237 / 1171 |
+
+Total wall against all 512 (interleaved medians, REPS 5-7):
+
+| machine | 1e13 | 1e14 | 1e15 | 1e16 |
+|---|---:|---:|---:|---:|
+| i5-11400F (WSL) | -31.8% | -27.1% | -6.4% | -0.9% |
+| i5-1235U | -37.5% | -22.9% | -6.4% | +0.9% |
+| i7-4770HQ (Mac 2015) | -33.3% | -21.7% | -3.0% | -0.1% |
+| i7-620M (Mac 2010) | -26.3% | -17.5% | -0.5% | -0.3% |
+
+(The 1235U's 1e16: D, which the change does not touch, +1.3%.) 1e17 unchanged.
+
+### count: workers kept alive between the parallel steps (kept, 2026-12-11)
+
+Creating and joining 11 std::threads: 0.46-0.49 ms on native Windows, 0.51-0.56 ms in WSL, 0.13-0.19
+ms on the i5-1235U's Linux; a Gourdon run has a dozen parallel steps (B, the mu/lpf table, two sets
+of reciprocals, Phi0, D's tiers in two passes, its hyperbola, its sieve, A + C). `run_workers` runs
+them on a pool started at the first step (`-DWORKER_POOL_SET=0`: fresh threads per step, as before);
+the base sieve, shared with eratostenes, keeps its own threads. Native Windows, process wall from
+PowerShell (median of 11): -1.3..-2.5 ms at 1e11-1e16 (1e11 16.6 -> 14.3 ms, 1e16 335.3 -> 332.8 ms).
+WSL, interleaved medians of 7: 1e11 -16.7%, 1e13 -12.5%, 1e14 -2.8%, 1e15 -2.0%, 1e16 -2.7%, user
+cycles +0.2..+4% (the idle workers' wake-ups). Linux, 1e12 / 1e13 / 1e14 / 1e15: i5-1235U -11.1 /
+-17.6 / -2.7 / -3.8% (user instructions +2..+11%, cycles +2..+15%: to look at if the pool ever
+costs wall time), Mac 2015 0 / 0 / 0 / -0.4% (1e11 -14%), Mac 2010 -4.2 / 0 / 0 / +0.9%.
+
+### count past 1e21: the cap on y (measured, lifted the same day, 2026-12-12)
+
+The user's i5-13500 (20 threads, 62.6 GiB), count 28c1404 against primecount 9.1, one run each:
+1e19 0.95x, 1e20 0.99x, 1e21 1.03x, 1e22 1.11x, 1e23 1.73x (4859 s against 2809 s). primecount
+grows 3.9-4.0x per decade throughout; count 4.1, 4.0, then 4.3 and 6.25x. y is capped at INT32_MAX
+(`Y_MAX`, cut_y), which first bites at 1e22: the default alpha asks y = 2.87e9 there (alpha 133.1)
+and 7.35e9 at 1e23 (158.4), so the run gets alpha 99.7 (x0.749) and 46.3 (x0.292). The same
+fractions of the default alpha at 1e19 on the dev PC (WSL, 12 threads, 2 rounds): total 16.5-16.8 s
+at 1.0, 17.8-18.6 s at 0.749 (+6..+13%), 24.3-24.7 s at 0.292 (+46..+48%; B 1.2 -> 4.0 s, D 10.8 ->
+16.0 s). Memory, estimated from the layouts (not measured): with the cap, ~25 GiB at 1e22 and ~40
+GiB at 1e23 during D (count index 19.6 GiB, mu/lpf table 8 GiB, D's candidate tiers ~10.7 GiB at
+8 bytes per candidate per tier, tier fractions summing to ~0.67 of y), within the server's RAM.
+Without the cap, 1e23's y = 7.35e9 would need ~86 GiB in today's layout (mu/lpf 27.4 GiB, tiers
+36.5 GiB, the primes up to y past 2^32): lifting it needs the y-sized tables compacted first.
+
+### count: the y-sized tables compacted, y up to sqrt(N) past 2^64 (kept, 2026-12-12)
+
+What lifts the cap above. The mu/lpf table keeps only the n coprime to 30, by wheel index (4 bytes
+per 30/8 numbers, 1.07 y bytes): every reader wants the n with lpf past a prime >= 5 (Phi0's p_k >= 5
+once `GOURDON_MIN` = 625, up from 100; LMO's leaves start past 13), so its loops (Phi0, LMO's ordinary
+and easy leaves, the levels' first v) walk wheel indices. An lpf past INT32_MAX (a prime n once y
+passes 2^31) is stored as INT32_MAX: the readers compare it only with primes up to N^(1/4). D's
+candidate tiers become one bitmap per tier over those wheel indices (y / 30 bytes each, where a
+list of (n, lm[n]) took 8 bytes per candidate per tier); a level's start in a chunk is a wheel
+index (O(1), no binary search), and the walk down reads the sign and lpf from the table. Bit j of
+word i is k = 64 i + 63 - j, so going down k is going up j: each step clears the lowest set bit
+(`w &= w - 1`, 1 cycle) where clearing the highest (lzcnt, sub, shlx, andn) chained 5 cycles per
+candidate, which was the whole first cost of the bitmaps (1e17, one thread, user cycles: compact
+table alone 31.57 G, tiers walked from the top bit 33.17 G, from the low bit 31.77 G; branch misses
+264 -> 275 M, the word changes). The primes list is 64-bit (sentinel UINT64_MAX; its three
+products against the sentinel became divisions or an isqrt bound), and the leaves' divisors are 64-bit
+on the 128-bit path. y stays capped at INT32_MAX below 2^64 (`leaf_bits` converts 32-bit signed
+divisors, and y <= sqrt(N) < 2^32 there anyway); past 2^64 it may reach sqrt(N).
+
+WSL, dev PC, interleaved medians of 5 against round 24 (checks: ./count, --lmo and the default at
+100..1e14, -t 1, --int128, primecount 1e17..2e19): total -3.0 / -2.5 / -1.7 / -0.5% at 1e14 / 1e16
+/ 1e17 / 1e18, D -5.3 / -2.3 / -3.0 / -1.4%. y past 2^31 and 2^32 on the 128-bit path, native Windows
+(32 GiB): 2e19 at y = 2.06e8 (default), 2.44e9 (alpha 900) and 4.47e9 (alpha 1700, y = sqrt(N))
+against primecount's 460637655126005490; 1e20 at y = 4.14e8 (default), 2.32e9 and 4.64e9 against the
+published 2220819602560918840; all six exact (peak working set 7.2 GiB at y = 4.47e9). 1e19, WSL,
+interleaved medians of 5: total -1.9%, D -1.4% (17.93 -> 17.58 s). Fleet against round 24, medians of
+5 at 1e13-1e17 (checks ok): i5-1235U -0.2..-3% (1e14 +2.8%, at 37 ms), Mac 2015 total 0..+0.7% with D
++0.9..+1.6% at 1e15-1e17, Mac 2010 total within 0.8% with D 0..+1.1% (the walk reads lm once per
+candidate, 4 bytes at its own position, where the lists streamed 8 bytes per candidate; on the Macs
+that costs about what the smaller table saves). Peak RSS, WSL, default alpha, before -> after: 1e18
+0.58 -> 0.21 GiB, 1e19 1.59 -> 0.56 GiB, 1e20 4.51 -> 1.54 GiB. Estimated from the layouts (1e20's
+1.5 GiB matches): 1e22 at its default y = 2.87e9 ~12 GiB during D (count index 6.2, mu/lpf 2.9,
+tiers ~0.9, primes 1.0, reciprocals 1.2), 1e23 at y = 7.35e9 ~34 GiB (19.6, 7.3, ~2.1, 2.6, 2.9),
+against ~25 and ~40 GiB before with y capped at 2^31 (the count index's sieve also holds its base
+bitmap at startup, +half of it). The 1e19 runs at the capped alphas' fractions predicted -6..-13% at
+1e22 and about a third off at 1e23; the server will tell.
+
+### count: P2 by recursion, nothing sieved past sqrt(N) (measured, 2026-12-12)
+
+The user's idea, already `--p2-rec` (pi_rec): each pi(N/p), p in (N^(1/3), sqrt(N)], solved again by
+the same formula with the primes up to sqrt(N/p); one level down the values are at most (N^(2/3))^(2/3)
+= N^(4/9) < sqrt(N), read from the count index, so the recursion is two levels deep and nothing is
+sieved past sqrt(N). Against `--lmo` (the same phi(N) and y, P2 by one sieve pass over (sqrt(N), N/y]),
+WSL, one thread:
+
+| N | --lmo | --p2-rec | ratio | phi nodes in the pi(N/p) |
+|---|---:|---:|---:|---:|
+| 1e10 | 0.005 s | 0.010 s | 2x | 1.10e6 |
+| 1e11 | 0.006 s | 0.059 s | 10x | 8.96e6 |
+| 1e12 | 0.021 s | 0.438 s | 21x | 7.19e7 |
+| 1e13 | 0.077 s | 2.611 s | 34x | 4.89e8 |
+| 1e14 | 0.346 s | 18.77 s | 54x | 3.70e9 |
+
+The recursion grows x5.9, 7.4, 6.0, 7.2 per decade (its nodes x7.4-8.1), near N^(5/6)'s x6.8: each
+pi(N/p) pays its own phi, ~(N/p)^(2/3), and the sum over the ~pi(sqrt N) values of p is ~N^(5/6);
+the sieve pass pays the range (sqrt(N), N/y] once for all of them. Memory stays at sqrt(N), time
+does not: at this slope 1e20 would take ~2e6 s on one thread.
 
 ## Open threads
 
