@@ -12,8 +12,8 @@
 // MAX_LIMIT, A + C's X = N / p (past 2^64 from ~6e23) by floating division
 // whose quotients, at most sqrt(N), stay exact below 2^52. That sets the
 // ceiling, COUNT_MAX = 2^104 - 1 (~2.0e31); the RAM binds long before: the
-// y-sized tables (the mu/lpf table, 4 bytes per number coprime to 30, D's
-// tiers, the reciprocals, the primes listed), ~7-8 TB at 10^30 with the
+// y-sized tables (the mu/lpf table, 3 bytes per number coprime to 30, D's
+// tiers, the reciprocals, the primes listed), ~6 TB at 10^30 with the
 // default alpha. With N below 2^64, y is capped at INT32_MAX (cut_y): the
 // hard leaves' fast division takes 31-bit divisors, and y <= sqrt(N) < 2^32
 // there anyway. Past 2^64 y may reach sqrt(N): the base-prime list holds
@@ -117,6 +117,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -248,7 +249,7 @@ constexpr bool WIDE = std::is_same_v<T, u128>;
 // The largest N: A + C's reads past X = 2^64 divide in floating point
 // (div_fp), exact for quotients below 2^52, and its quotients reach sqrt(N).
 // Every other quotient stays below 2^64 or in 128 bits (see the top). Memory
-// binds well before: ~7-8 TB at 10^30 with the default alpha.
+// binds well before: ~6 TB at 10^30 with the default alpha.
 constexpr u128 COUNT_MAX = (u128{1} << 104) - 1;
 
 uint64_t icbrt(u128 n) {
@@ -1105,7 +1106,7 @@ constexpr uint64_t LMO_POPC_GROUP = LMO_POPC_GROUP_SET; // 1: a word at a time
 static_assert(LMO_POPC_GROUP >= 1 && LMO_POPC_GROUP <= 8, "the segment's words are padded by 7");
 // AVX-512's vpopcntq (NO_VPOPCNT builds without it: D's AVX2 forms below, or
 // with NO_AVX2_D too its scalar ones).
-#if defined(__AVX512VPOPCNTDQ__) && defined(__AVX512F__) && !defined(NO_VPOPCNT)
+#if defined(__AVX512VPOPCNTDQ__) && defined(__AVX512F__) && defined(__AVX512BW__) && !defined(NO_VPOPCNT)
 #define LMO_VPOPCNT_ON 1
 #endif
 inline uint64_t popcount_words(const uint64_t* w, uint64_t a, uint64_t b) {
@@ -1469,22 +1470,67 @@ struct NoInitAlloc : std::allocator<T> {
     template <typename U, typename... A>
     void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }
 };
-// mu(n) lpf(n) for the squarefree n <= y coprime to 30, by wheel index
-// (lm[k] for n = wheel_number(k), k < wheel_k(y)), 0 for the other n and for
-// n = 1. Every reader wants the n with lpf(n) > p for some p >= 5 (Gourdon
-// runs from N = 625, where p_k >= 5; LMO's leaves start past p_6 = 13), so
-// the multiples of 2, 3 and 5 are left out: 8 entries per 30 numbers. An
-// lpf past INT32_MAX (a prime n, once y passes 2^31) is stored as INT32_MAX:
-// the readers compare it only with primes up to N^(1/4) or sqrt(y).
-using LmTable = std::vector<int32_t, NoInitAlloc<int32_t>>;
+// mu(n) and lpf(n) for the squarefree n <= y coprime to 30, by wheel index
+// (lm[k] for n = wheel_number(k), k < wheel_k(y)): mu(n) min(pi(lpf(n)),
+// LM_CAP) in 24 bits, 0 for the other n and for n = 1. Every reader wants the
+// n with lpf(n) > p for some p >= 5 (Gourdon runs from N = 625, where p_k >=
+// 5; LMO's leaves start past p_6 = 13), so the multiples of 2, 3 and 5 are
+// left out: 8 entries per 30 numbers, 0.8 bytes per number. A reader compares
+// pi(lpf(n)) with pi(p) of its level, p < N^(1/4): below LM_CAP up to 2^104
+// (pi(6.8e7) ~ 4e6), so the cap never decides (phi_lmo checks it).
+// LM_CAP_SET lowers the cap, to test it.
+#ifndef LM_CAP_SET
+#define LM_CAP_SET ((1 << 23) - 1)
+#endif
+static_assert(LM_CAP_SET >= 16 && LM_CAP_SET <= (1 << 23) - 1, "24-bit entries");
+constexpr int32_t LM_CAP = LM_CAP_SET;
+inline int32_t lm_entry(const uint8_t* e) {
+    uint32_t w;
+    std::memcpy(&w, e, 4);
+    return static_cast<int32_t>(w << 8) >> 8;
+}
+struct LmTable {
+    static constexpr uint64_t PAD = 256; // whole vector loads up to 64 entries past the end
+    std::vector<uint8_t, NoInitAlloc<uint8_t>> b;
+    uint64_t n = 0;
+    explicit LmTable(uint64_t count) : b(3 * count + PAD), n(count) { std::memset(b.data() + 3 * count, 0, PAD); }
+    uint64_t size() const { return n; }
+    const uint8_t* data() const { return b.data(); } // entry k at 3 k
+    int32_t operator[](uint64_t k) const { return lm_entry(b.data() + 3 * k); }
+    void set(uint64_t k, int32_t v) {
+        const uint32_t u = static_cast<uint32_t>(v);
+        std::memcpy(b.data() + 3 * k, &u, 3); // little-endian: its low 3 bytes
+    }
+};
+// 16 (AVX-512) or 8 (AVX2) entries from e on, as 32-bit lanes: each 128-bit
+// lane gathers its 4 entries' 12 bytes, spreads them to 4 bytes each, and
+// shifts the sign in from bit 23. Reads 64 or 32 bytes (LmTable::PAD).
+#if defined(LMO_VPOPCNT_ON)
+inline __m512i lm_load16(const uint8_t* e) {
+    const __m512i d = _mm512_permutexvar_epi32(_mm512_setr_epi32(0, 1, 2, 0, 3, 4, 5, 0, 6, 7, 8, 0, 9, 10, 11, 0),
+                                               _mm512_loadu_si512(e));
+    const __m512i v = _mm512_shuffle_epi8(d, _mm512_set4_epi32(0x0F0B0A09, 0x0F080706, 0x0F050403, 0x0F020100));
+    return _mm512_srai_epi32(_mm512_slli_epi32(v, 8), 8);
+}
+#endif
+#if defined(LMO_V256_ON)
+inline __m256i lm_load8(const uint8_t* e) {
+    const __m256i d = _mm256_permutevar8x32_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(e)),
+                                                  _mm256_setr_epi32(0, 1, 2, 0, 3, 4, 5, 0));
+    const __m256i v = _mm256_shuffle_epi8(d, _mm256_setr_epi32(0x0F020100, 0x0F050403, 0x0F080706, 0x0F0B0A09, 0x0F020100,
+                                                               0x0F050403, 0x0F080706, 0x0F0B0A09));
+    return _mm256_srai_epi32(_mm256_slli_epi32(v, 8), 8);
+}
+#endif
 
 // Built in blocks of whole turns of 30 on `threads` threads: in each block
-// the primes from 7 up to sqrt(y) leave, per n, its smallest one, the sign
-// (-1)^(factors found) and their product; a product short of n means one
-// more prime factor past sqrt(y) (n itself if none was found).
+// the primes from 7 up to sqrt(y) leave, per n, the index of its smallest
+// one, the sign (-1)^(factors found) and their product; a product short of n
+// means one more prime factor past sqrt(y) (n itself, a prime, if none was
+// found: its index counted from pi(lo - 1) on through the block).
 LmTable mu_lpf_table(uint64_t y, const Counter& C, unsigned threads) {
     LmTable lm(wheel_k(y)); // every entry written by its block below
-    const uint64_t np = C.upto(isqrt(y));
+    const uint64_t sq = isqrt(y), np = C.upto(sq);
     constexpr uint64_t BLOCK = WHEEL_MOD * 2048;
     const uint64_t nb = (y + 1 + BLOCK - 1) / BLOCK;
     std::atomic<uint64_t> next{0};
@@ -1501,23 +1547,26 @@ LmTable mu_lpf_table(uint64_t y, const Counter& C, unsigned threads) {
                 const uint64_t q = C.p[k], q2 = q * q;
                 for (uint64_t m = (lo + q - 1) / q * q; m < hi; m += q) {
                     const uint64_t i = m - lo;
-                    if (!lp[i]) lp[i] = static_cast<uint32_t>(q); // the smallest prime comes first
+                    if (!lp[i]) lp[i] = static_cast<uint32_t>(k + 1); // pi(q): the smallest prime comes first
                     sg[i] = static_cast<int8_t>(-sg[i]);
                     prod[i] *= q;
                 }
                 for (uint64_t m = (lo + q2 - 1) / q2 * q2; m < hi; m += q2) sg[m - lo] = 0;
             }
             const uint64_t k0 = lo / WHEEL_MOD * WHEEL_SIZE;
+            uint64_t pc = lo ? C.upto(lo - 1) : 3; // pi(n - 1) for the next n (2, 3 and 5 are no entries)
+            const bool small = lo <= sq;           // a block with primes q <= sqrt(y), lp of themselves
             for (uint64_t t = 0; t < len; t += WHEEL_MOD)
                 for (unsigned j = 0; j < WHEEL_SIZE; ++j) {
                     const uint64_t i = t + WHEEL_R[j], n = lo + i;
                     if (i >= len) break;
+                    if (n > 1 && (!lp[i] || (small && C.p[lp[i] - 1] == n))) ++pc; // n prime
                     int32_t sign = sg[i];
-                    const uint64_t l = lp[i] ? lp[i] : n;
+                    const uint64_t l = lp[i] ? lp[i] : pc; // pi(lpf(n))
                     if (prod[i] != n) sign = -sign;
                     // 0 when not squarefree, and for n = 1
-                    lm[k0 + t / WHEEL_MOD * WHEEL_SIZE + j] =
-                        n < 2 ? 0 : sign * static_cast<int32_t>(std::min<uint64_t>(l, INT32_MAX));
+                    lm.set(k0 + t / WHEEL_MOD * WHEEL_SIZE + j,
+                           n < 2 ? 0 : sign * static_cast<int32_t>(std::min<uint64_t>(l, LM_CAP)));
                 }
         }
     };
@@ -1595,8 +1644,10 @@ uint64_t sum_pi_quot(const Counter& C, const Recips& R, uint64_t X, uint64_t lo,
     return s;
 }
 // The same sum for X past 2^64 (A + C's X = N / p, from ~6e23): each quotient
-// by div_fp, X as a double and its low 64 bits, the quotients below 2^52.
-uint64_t sum_pi_quot_fp(const Counter& C, double xd, uint64_t xl, uint64_t lo, uint64_t hi) {
+// by div_fp, X as a double and its low 64 bits, the quotients below 2^52. Out
+// of line, as sum_pi_pairs_fp: inlined, they bloat A + C's segment loop,
+// whose narrow path every N below ~6e23 takes.
+[[gnu::noinline]] uint64_t sum_pi_quot_fp(const Counter& C, double xd, uint64_t xl, uint64_t lo, uint64_t hi) {
     uint64_t s = 0;
     for (uint64_t j = lo; j < hi; ++j) s += C.upto(div_fp(xd, xl, C.p[j]));
     return s;
@@ -1699,7 +1750,7 @@ uint64_t sum_pi_pairs(const PiPairs& S, const Recips& R, const uint64_t* p, uint
     return s;
 }
 // sum_pi_pairs for X past 2^64, as sum_pi_quot_fp.
-uint64_t sum_pi_pairs_fp(const PiPairs& S, const uint64_t* p, double xd, uint64_t xl, uint64_t lo, uint64_t hi) {
+[[gnu::noinline]] uint64_t sum_pi_pairs_fp(const PiPairs& S, const uint64_t* p, double xd, uint64_t xl, uint64_t lo, uint64_t hi) {
     const uint16_t* const u = S.u.data();
     uint64_t s = (hi - lo) * S.base;
     for (uint64_t j = lo; j < hi; ++j) s += u[(div_fp(xd, xl, p[j]) - S.low1) >> 1];
@@ -1750,7 +1801,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
         r.ordinary = 1;
         for (uint64_t k = 1, ke = wheel_k(y); k < ke; ++k) { // n = 7, 11, ... (lpf past 13 only)
             const int32_t e = lm[k];
-            if (static_cast<uint64_t>(e < 0 ? -e : e) <= C.p[c - 1]) continue;
+            if (static_cast<uint64_t>(e < 0 ? -e : e) <= c) continue; // lpf(n) <= p_c
             const uint64_t n = wheel_number(k), v = C.tiny(N / n, c);
             phi += e > 0 ? v : -v;
             ++r.ordinary;
@@ -1829,7 +1880,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                 } else {
                     for (uint64_t k = wheel_k(n_lo - 1), ke = wheel_k(y); k < ke; ++k) { // n in [n_lo, y]
                         const int32_t e = lm[k];
-                        if (static_cast<uint64_t>(e < 0 ? -e : e) <= q) continue;
+                        if (static_cast<uint64_t>(e < 0 ? -e : e) <= b + 1) continue; // lpf(n) <= q = p_(b+1)
                         const uint64_t n = wheel_number(k), v = value(nq / n);
                         sum += e > 0 ? -v : v;
                         ++count;
@@ -1855,9 +1906,11 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
     for (uint64_t b = c; b < b_end; ++b) {
         HardLevel h;
         h.p = C.p[b];
+        h.pi_p = b + 1;
         // A leaf's n has lpf(n) > p, so p < n <= N / p^3 and p^4 < N: no
         // level from N^(1/4) on has one, nor the hyperbola's (H >= p >= U).
         if (static_cast<u128>(h.p) * h.p * h.p * h.p >= static_cast<u128>(N)) break;
+        if (h.pi_p >= static_cast<uint64_t>(LM_CAP)) throw std::logic_error("count: a level past the mu/lpf table's cap");
         h.np = N / h.p;
         h.n_min = y / h.p + 1;
         h.n_max = static_cast<uint64_t>(std::min<T>(y, h.np / h.p / h.p)); // N / p^3 (p^3 itself may pass 2^64)
@@ -1881,13 +1934,12 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                 h.hg = G;
                 h.hh = H;
                 h.hu = U;
-                h.pi_p = b + 1;
                 h.n_max = G;
             }
         }
         for (uint64_t k = wheel_k(h.n_min - 1), ke = h.n_max >= h.n_min ? wheel_k(h.n_max) : 0; k < ke; ++k) {
             const int32_t e = lm[k];
-            if (static_cast<uint64_t>(e < 0 ? -e : e) > h.p) {
+            if (static_cast<uint64_t>(e < 0 ? -e : e) > h.pi_p) {
                 h.maxv = div64(h.np, wheel_number(k));
                 break;
             }
@@ -1977,10 +2029,13 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
         // y = 7.35e9). Bit j of word i is k = 64 i + 63 - j: the walk goes
         // down k, so up j, and each step clears the lowest set bit (a
         // 1-cycle chain, where clearing the highest one takes 5).
-        std::vector<uint64_t> th{L[0].p}; // tier t: the n with lpf past th[t]
+        std::vector<uint64_t> th{L[0].p}, ti{L[0].pi_p}; // tier t: the n with lpf past th[t] = p_(ti[t])
         std::vector<size_t> tier(nl);
         for (uint64_t l = 0; l < nl; ++l) {
-            if (L[l].p >= LMO_TIER_STEP * th.back()) th.push_back(L[l].p);
+            if (L[l].p >= LMO_TIER_STEP * th.back()) {
+                th.push_back(L[l].p);
+                ti.push_back(L[l].pi_p);
+            }
             tier[l] = th.size() - 1;
         }
         const size_t nt = th.size();
@@ -1999,13 +2054,13 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                         for (uint64_t j = 0, k = wi * 64; j < 64 && k < ky; ++j, ++k) {
                             const int32_t e = lm[k];
                             const uint64_t a = static_cast<uint64_t>(e < 0 ? -e : e);
-                            for (size_t t = 0; t < nt && a > th[t]; ++t) wt[t] |= uint64_t{1} << (63 - j);
+                            for (size_t t = 0; t < nt && a > ti[t]; ++t) wt[t] |= uint64_t{1} << (63 - j);
                         }
                         for (size_t t = 0; t < nt; ++t) tbits[t * kw + wi] = wt[t];
                     }
             });
         }
-        const int32_t* const lmd = lm.data();
+        const uint8_t* const lmd = lm.data();
         // v by the fast division (leaf_bits) needs v < 2^52 and n < 2^52,
         // past 2^64 too (below it the walk is always narrow).
         const bool narrow_ok = r.top < (uint64_t{1} << 52) && y < (uint64_t{1} << 52);
@@ -2125,10 +2180,10 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                 std::vector<uint64_t> cur(nl), next_v(nl);
                 auto settle = [&](uint64_t l, uint64_t pos) { // move down to a qualifying candidate
                     const uint64_t* const b = tb[l];
-                    const uint64_t q = L[l].p, lo = klo[l];
+                    const uint64_t qi = L[l].pi_p, lo = klo[l];
                     for (uint64_t k; (k = prev_bit(b, lo, pos)) != UINT64_MAX; pos = k) {
-                        const int32_t e = lmd[k];
-                        if (static_cast<uint64_t>(e < 0 ? -e : e) > q) {
+                        const int32_t e = lm[k];
+                        if (static_cast<uint64_t>(e < 0 ? -e : e) > qi) {
                             cur[l] = k + 1;
                             next_v[l] = div64(L[l].np, wheel_number(k));
                             return;
@@ -2352,7 +2407,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                 // while y < 2^31 (always below 2^64); past it (NBASE) nb0 = the
                                 // lowest word's first number, so the words walked must span
                                 // fewer than 2^32.
-                                const uint64_t q = h.p, n_lo = div_cap(h.np, hi, UINT64_MAX);
+                                const uint64_t qi = h.pi_p, n_lo = div_cap(h.np, hi, UINT64_MAX); // lpf(n) > q: pi(lpf(n)) > qi
                                 const uint64_t lo = std::max(klo[l], wheel_k(n_lo)); // n > n_lo
                                 const uint64_t il = lo >> 6, top = cur[l] - 1;
                                 auto walk = [&](auto narrow, auto base) __attribute__((always_inline)) {
@@ -2417,7 +2472,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                         uint64_t bv[LEAF_BATCH + 64 + LEAF_LANES];
                                         unsigned nb = 0;
                                         const __m512i rev = _mm512_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
-                                        const __m512i qv = _mm512_set1_epi32(static_cast<int32_t>(q));
+                                        const __m512i qv = _mm512_set1_epi32(static_cast<int32_t>(qi));
                                         __m512i wd[4]; // the numbers of a word's indices, from its top, less its first
                                         for (unsigned c = 0; c < 4; ++c)
                                             wd[c] = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(W64_DOWN.v + 16 * c)));
@@ -2430,7 +2485,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                                     const uint64_t base = wi * 64 + 48 - 16 * c;
                                                     const uint64_t lim = top + 1 > base ? std::min<uint64_t>(top + 1 - base, 16) : 0;
                                                     const __mmask16 ml = static_cast<__mmask16>(lim >= 16 ? 0xFFFFu : (1u << lim) - 1);
-                                                    const __m512i ev = _mm512_permutexvar_epi32(rev, _mm512_maskz_loadu_epi32(ml, lmd + base));
+                                                    const __m512i ev = _mm512_permutexvar_epi32(rev, _mm512_maskz_mov_epi32(ml, lm_load16(lmd + 3 * base)));
                                                     const __mmask16 m = _mm512_mask_cmpgt_epi32_mask(static_cast<__mmask16>(w >> (16 * c)),
                                                                                                      _mm512_abs_epi32(ev), qv);
                                                     _mm512_storeu_si512(bn + nb, _mm512_maskz_compress_epi32(m, _mm512_add_epi32(nwv, wd[c])));
@@ -2456,7 +2511,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                         alignas(32) int32_t be[LEAF_BATCH + 64 + 8];
                                         uint64_t bv[LEAF_BATCH + 64 + LEAF_LANES];
                                         unsigned nb = 0;
-                                        const __m256i qv = _mm256_set1_epi32(static_cast<int32_t>(q)),
+                                        const __m256i qv = _mm256_set1_epi32(static_cast<int32_t>(qi)),
                                                       lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
                                         __m256i wu[8]; // the numbers of a word's indices 8 c to 8 c + 7, less its first
                                         for (unsigned c = 0; c < 8; ++c)
@@ -2469,11 +2524,11 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                                     // byte 7 - c of w, reversed. Read up to top only (the last
                                                     // word of lm may be partial).
                                                     const uint64_t base = wi * 64 + 8 * c;
-                                                    const int32_t* const src = lmd + base;
+                                                    const uint8_t* const src = lmd + 3 * base;
                                                     const __m256i ev =
                                                         base + 8 <= top + 1
-                                                            ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src))
-                                                            : _mm256_maskload_epi32(src, _mm256_cmpgt_epi32(_mm256_set1_epi32(static_cast<int32_t>(
+                                                            ? lm_load8(src)
+                                                            : _mm256_and_si256(lm_load8(src), _mm256_cmpgt_epi32(_mm256_set1_epi32(static_cast<int32_t>(
                                                                                               top + 1 > base ? top + 1 - base : 0)),
                                                                                           lanes));
                                                     const unsigned m =
@@ -2502,7 +2557,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                     } else
     #endif
                                     {
-                                        const int32_t* le = lmd + (wi << 6) + 63; // word wi's entries of lm, from its top
+                                        const uint8_t* le = lmd + 3 * ((wi << 6) + 63); // word wi's entries of lm, from its top
                                         for (bool more = true; more;) {
                                             LeafN bn[LEAF_BATCH];
                                             int32_t be[LEAF_BATCH];
@@ -2516,16 +2571,16 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                                     }
                                                     --wi;
                                                     nw -= 240;
-                                                    le -= 64;
+                                                    le -= 3 * 64;
                                                     w = b[wi] & (wi == il ? mlo : ~uint64_t{0});
                                                     continue;
                                                 }
                                                 const unsigned j = static_cast<unsigned>(__builtin_ctzll(w));
                                                 w &= w - 1;
-                                                const int32_t e = le[-static_cast<std::ptrdiff_t>(j)];
+                                                const int32_t e = lm_entry(le - 3 * static_cast<std::ptrdiff_t>(j));
                                                 bn[nb] = static_cast<LeafN>(nw + W64_DOWN.v[j]);
                                                 be[nb] = e;
-                                                nb += static_cast<uint64_t>(e < 0 ? -e : e) > q;
+                                                nb += static_cast<uint64_t>(e < 0 ? -e : e) > qi;
                                             } while (nb < LEAF_BATCH);
                                             if (!nb) break;
                                             process(bn, be, bv, nb);
@@ -2808,7 +2863,7 @@ GourdonTerms gourdon_terms(T N, uint64_t y, const Counter& C, const LmTable& lm,
     // past p_k, n = 1 included (LMO's ordinary leaves, at k).
     t0 = std::chrono::steady_clock::now();
     {
-        const uint64_t pk = C.p[g.k - 1], K = g.k, ky = lm.size(); // p_k >= 5: N >= GOURDON_MIN
+        const uint64_t K = g.k, ky = lm.size(); // p_k >= 5: N >= GOURDON_MIN
         const uint64_t blocks = std::max<uint64_t>(1, std::min<uint64_t>(y / 4096, uint64_t{threads} * 16));
         std::atomic<uint64_t> next{0};
         const unsigned workers = static_cast<unsigned>(std::min<uint64_t>(std::max(1u, threads), blocks));
@@ -2821,7 +2876,7 @@ GourdonTerms gourdon_terms(T N, uint64_t y, const Counter& C, const LmTable& lm,
                 const uint64_t from = std::max<uint64_t>(1, ky * bk / blocks), to = ky * (bk + 1) / blocks;
                 for (uint64_t k = from; k < to; ++k) {
                     const int32_t e = lm[k];
-                    if (static_cast<uint64_t>(e < 0 ? -e : e) <= pk) continue;
+                    if (static_cast<uint64_t>(e < 0 ? -e : e) <= K) continue; // lpf(n) <= p_k
                     const uint64_t n = wheel_number(k);
                     T v;
                     if constexpr (WIDE<T>)
@@ -2998,8 +3053,10 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
     // windows'), with no barrier between windows: window k (segments
     // [phase[k + 1], phase[k + 2])) goes into buffer k % 2, sieved by the
     // worker that takes window k - 1's first segment (window 0 before they
-    // start) once window k - 2's segments are all done; a worker taking a
-    // segment of window k waits until it is sieved. The others go on meanwhile.
+    // start) once window k - 2's segments are all done, on `threads` threads
+    // of its own: one alone falls behind the others' segments of window k. A
+    // worker taking a segment of window k waits until it is sieved. The others
+    // go on meanwhile.
     std::atomic<uint64_t> next{0};
     const uint64_t nwin = phase.size() - 2;
     PiWindow buf[2];
@@ -3059,7 +3116,7 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
                     std::unique_lock<std::mutex> lk(mu);
                     cv.wait(lk, [&] { return ready[k] != 0; });
                 }
-                if (sg == phase[k + 1] && k + 1 < nwin) fill(k + 1, 1); // the next window, by this worker
+                if (sg == phase[k + 1] && k + 1 < nwin) fill(k + 1, threads); // the next window, by this worker
                 win = &buf[k % 2];
             }
             const bool by_seg = AC_PI_SEG && low > 0; // the first segment's v < 7 need upto's own count
@@ -3336,7 +3393,7 @@ void usage(const char* prog) {
                  "  primecount implements it), cut at y = alpha N^(1/3), N^(1/3) < y <= sqrt(N).\n"
                  "  N accepts k/m/b/g/t suffixes and 1e12 notation, up to 2^104 - 1 (~2.0e31);\n"
                  "  past 2^64 Gourdon's algorithm runs on 128-bit arithmetic. Its memory grows\n"
-                 "  with y (the mu/lpf table, the primes up to y): ~6 GiB at 10^22.\n"
+                 "  with y (the mu/lpf table, the primes up to y): ~5 GiB at 10^22.\n"
                  "  pi(N) goes to stdout; the breakdown and the times to stderr.\n"
                  "  --lmo, --legendre, --groups and --p2-rec take the other way, pi(N) as\n"
                  "  N - 1 - c(1, N): the composites up to N, by inclusion-exclusion over the\n"

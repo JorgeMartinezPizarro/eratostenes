@@ -3418,14 +3418,74 @@ self-tests keep the whole index. `PI_WINDOW_WORDS_SET` forces small windows and
 read pi(X / hi) even when empty, c0 = hi, harmless with the whole index) and, below N ~ 1e6, a
 first window starting at 0, whose segment needs `upto`'s own count of 2, 3 and 5: hence the floor.
 
-@M22@
+Native, dev PC, 12 threads, 1e22, 60c7115 against the tree with all of the above (A + C still
+with a barrier per window), two runs each in ABBA order, peak memory sampled every 2 s:
+
+| | 60c7115 | this tree | |
+|---|---:|---:|---:|
+| sieve + index | 6.82 s | 4.25 s | -38% |
+| A+C | 372.3 s | 399.2 s | +7.2% |
+| B | 92.4 s | 99.4 s | +7.6% |
+| D | 514.8 s | 421.5 s | -18.1% |
+| total | 991.8 s | 930.0 s | -6.2% |
+| peak working set / commit | 12.12 / 13.11 GiB | 5.08 / 6.06 GiB | -54% commit |
+
+The windows themselves cost little: at 1e21, the same tree with the index up to sqrt(N)
+(`PI_INDEX_MIN_SET` past it) against the windows, ABBA: A+C 86.97 / 86.96 s, B 21.43 / 22.00 s
+(+2.7%), total 220.0 / 218.6 s, peak commit 3.25 / 2.07 GiB. Timed by phase there: A + C's first
+step (the C1 leaves and the segments on the index, v < 1.1e9) is 76.1 of its 87 s, the 8 windows
+10.6 s, their sieving 0.93 s, the threads idle at the barriers 0.03 thread-s; B's pi_points 0.98
+s, its walk's blocks 6.6 thread-s. A + C now runs without barriers (two window buffers; the worker
+that takes a window's first segment sieves the next one on all threads while the rest go on):
+same results, `make test` and the window checks pass. Sieved on one thread instead, the windows
+fell behind at 1e22 (WSL, timed: 25 windows, 19.3 s of sieving, the others waiting 32.8
+thread-s; on all threads 6.3 s and 0.6 thread-s, A + C 388.4 -> 380.3 s, one run each; at 1e21
+7.7 -> 0.1 thread-s).
+
+The +7% of A + C against 60c7115 was not the windows. The same work (reads, leaves, segments and
+the sum equal at 1e20 and 1e21) took +2.6% instructions:u and +2.8% cycles:u at 1e21 (WSL, A + C
+only, 4 rounds ABBA, against the tree before this entry), all of it in A + C's segment loop (+18%
+of its instructions by `perf record`; `sum_pi_pairs`, 90% of them, unchanged): `sum_pi_quot_fp`
+and `sum_pi_pairs_fp`, inlined into the loop, worsened the narrow path's code. Out of line
+(`noinline`, not `cold`: past ~6e23 they are the path): +0.8% instructions and +1.3% cycles at
+1e21; at 1e22 +0.85% / +1.1%, and +3.2% wall (2 rounds ABBA; most of the wall's rest was the
+windows' sieving, ~19 thread-s, and the waits above). A 16-byte span per C prime, so that a
+segment's scan skips the 144-byte Prime of the C primes with no leaf in it, did nothing (-0.2%
+cycles): dropped.
 
 At 1e30 (alpha 397, y = 3.97e12) the peak is now the y-sized tables: the mu/lpf table 4.2 TB,
 the primes listed 1.1 TB, D's tiers and A + C's reciprocals (not held together) 1-2 TB, the index
 up to y 0.17 TB: ~7-8 TB, against ~48 TB with the whole index. The time, by the measured x4.3 per
 decade from 1e22 to 1e23 on the server (2999 s at 1e23): ~8e7 s, ~2.6 years. Past ~1.2e24 every
 D level has N / q >= 2^64, so the hyperbola (-20% of D at 1e22) is off there; its reads (t <= y)
-would take `div_fp` the same way.
+would take `div_fp` the same way. (The 24-bit mu/lpf table, below, takes the table to 3.2 TB and
+the peak to ~6 TB.)
+
+### count's mu/lpf table: pi(lpf) in 24 bits (kept, 2026-12-13)
+
+The table held mu(n) lpf(n) in an `int32_t` per n coprime to 30 up to y: 1.07 bytes per number,
+the largest y-sized table (11.4 GiB of the ~19 GiB at 3e23, 4.2 of ~7-8 TB at 1e30). primecount
+9.1 keeps 2 pi(lpf) + the sign in 16 bits per n coprime to 2310 (0.42 bytes per number): its
+readers only compare lpf(n) with a level's prime, so the prime's index does as well, and the
+primes n get a mark instead of their index. 16 bits hold pi(sqrt(y)) only up to y < 1.49e11
+(~2e26 with our alpha; primecount lowers alpha by 30% past it, else 32-bit entries); 1e30 needs
+19 bits. Here: mu(n) min(pi(lpf(n)), 2^23 - 1) in 3 bytes, still per n coprime to 30 (0.8 bytes
+per number, -25%), one layout for every N up to 2^104. Every reader (LMO's ordinary and easy
+leaves, the levels' hyperbola bound and tiers, D's walk, Phi0) compares with pi(p) of its level,
+p < N^(1/4), and pi(N^(1/4)) < 4e6 there, so the cap never decides (the levels check it). The
+primes n keep their exact index (the builder counts them from pi(lo - 1) through each block),
+since some readers meet primes n <= p (LMO's ordinary leaves at p_6, Phi0 at p_k). D's vector
+loads take 64 or 32 bytes and spread each 128-bit lane's 12 to 4 x 4 bytes (`permutexvar` and
+`shuffle_epi8`, the sign by a shift pair); the table is padded by 256 bytes for them.
+
+WSL, dev PC, 12 threads, 1e22, D only (`ERA_D_ONLY`), the old table against the new, 2 rounds
+ABBA: D 426.6 / 428.1 s (+0.4%), cycles:u 20.87 / 20.78e12 (-0.4%), instructions:u +1.0% (the
+unpacking), the table built in 4.18 / 4.27 s, peak RSS 5217 / 4488 MiB (-14%). D equal in all
+four. Checked: `make test`, and D's AVX-512, AVX2 (`NO_VPOPCNT`) and scalar (`NO_AVX2_D`) forms
+at 704970-1e20 with --int128, --alpha 3 / 900, -t 1 and --lmo, plus the cap lowered to 2047
+(`LM_CAP_SET`, below pi(y) and above pi(N^(1/4)) at 1e10-1e16), so that saturated entries are
+read: 83 of 83. Left: the wheel of 2310 (480 entries per 2310 numbers, -22% more) needs every
+reader to want lpf(n) > 11, which Gourdon at small N (p_k = 5, 7) does not.
 
 ## Open threads
 
@@ -3471,14 +3531,20 @@ Where the time still goes, and what nothing measured so far has fixed:
   D 1.10x ([entry](#count-past-y--231-the-narrow-walk-with-a-base-and-the-reciprocals-past-260-kept-2026-12-12)).
   Swept at 1e22, alpha is flat from 133 to 213, and at primecount's y B is 0.78x of its: D
   (1.08x there) is the term behind
-  ([entry](#count-alpha-at-1e22-flat-from-133-to-213-measured-2026-12-13)). The server's and the
-  255HX's terms are unmeasured. On the
+  ([entry](#count-alpha-at-1e22-flat-from-133-to-213-measured-2026-12-13)). The server at 1e23
+  (f0bae90 or later, one run each) is 1.15x: A+C 1146.7 / 1231.1 s (0.93x), B 312.2 / 226.5 s
+  (1.38x), D 1617.1 / 1234.0 s (1.31x), total 3100.3 / 2695.3 s, at y = 7.35e9 (alpha 158.4)
+  against primecount's 1.25e10 (269.8). B and D sieve up to N / y, 1.7x farther for us: per
+  unit of that range both are ahead, so the server wants a larger alpha than the dev PC (its D
+  has no leaf vectors: AVX-VNNI); an alpha sweep there is the next measurement. On the
   hybrids D keeps 32 KiB segments everywhere; choosing per chunk by the CPU it runs on would give
   their P-cores the -3.6%
   ([entry](#ds-segments-grow-along-the-sieve-up-to-a-quarter-of-the-l2-32-kib-where-cores-share-an-l2-kept-2026-12-12)).
 - **count at 1e15-1e16 on the 20-thread hybrids**: the i5-13500 (Linux) and the 255HX (Windows),
   b517c00, are 1.28x primecount at 1e15 (12-18 ms behind) and 1.05-1.13x at 1e16, level from 1e17
-  to 1e20 (0.93-1.01x); the dev PC wins there. Unmeasured where the milliseconds go.
+  to 1e20 (0.93-1.01x); the dev PC wins there. The 255HX at 5479111 (one run, other jobs on it):
+  1.30x at 1e15, 1.01x at 1e16, 0.94 / 0.96 / 0.89 / 0.93x at 1e17-1e20. Unmeasured where the
+  milliseconds go.
 - **count's D on AVX2**: the walk by vectors wins on Golden Cove P-cores (-8%) and loses on the
   E-cores and Haswell, so it is off there
   ([entry](#d-by-avx2-vectors-the-gathering-and-the-crossing-kept-the-walk-not-2026-12-12));
