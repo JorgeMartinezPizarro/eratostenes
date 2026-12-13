@@ -2971,7 +2971,7 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
     constexpr uint64_t WORD = 64 / WHEEL_SIZE * WHEEL_MOD; // 240 numbers
     const uint64_t SEG = AC_SEG_WORDS * WORD, end = sqrtx + 1;
     // Segments below zb read the count index; past it (limit < top) come
-    // windows of it, each sieved and then its segments read, one at a time.
+    // windows of it (see the workers below).
     const uint64_t zb = C.limit < C.top ? std::min(end, (C.limit + 1) / WORD * WORD) : end;
     if (zb < end && !AC_PI_SEG) throw std::logic_error("count: A + C past the count index needs AC_PI_SEG");
     std::vector<uint64_t> sb{0}; // segment i: v in [sb[i], sb[i + 1])
@@ -2994,9 +2994,34 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
     st.segments = nseg;
     const uint64_t i_c1 = std::min(pi_xs, pi_sqrty); // C's leaves p q r: i in [i_c, i_c1)
     const uint64_t n1 = i_c1 > i_c ? i_c1 - i_c : 0; // the p q r first: the longest
+    // The tasks in one order (the C1 leaves, the index's segments, then the
+    // windows'), with no barrier between windows: window k (segments
+    // [phase[k + 1], phase[k + 2])) goes into buffer k % 2, sieved by the
+    // worker that takes window k - 1's first segment (window 0 before they
+    // start) once window k - 2's segments are all done; a worker taking a
+    // segment of window k waits until it is sieved. The others go on meanwhile.
     std::atomic<uint64_t> next{0};
-    uint64_t t_end = 0, t_off = 0; // the phase's tasks: [0, t_end) as n1 + segment - t_off
-    const PiWindow* win = nullptr; // the phase's window, or none
+    const uint64_t nwin = phase.size() - 2;
+    PiWindow buf[2];
+    uint64_t base_next = 0; // the bitmap primes before the next window to sieve
+    std::vector<std::atomic<uint64_t>> done(nwin);
+    std::vector<uint8_t> ready(nwin, 0); // under mu
+    std::mutex mu;
+    std::condition_variable cv;
+    auto fill = [&](uint64_t k, unsigned th) {
+        if (k >= 2) {
+            const uint64_t want = phase[k] - phase[k - 1]; // window k - 2's segments
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return done[k - 2].load(std::memory_order_acquire) == want; });
+        }
+        const uint64_t wa = sb[phase[k + 1]] / WORD, wb = (sb[phase[k + 2]] + WORD - 1) / WORD;
+        if (k == 0) base_next = C.before(wa);
+        buf[k % 2].fill(C, wa, wb, base_next, th);
+        base_next += buf[k % 2].total;
+        std::lock_guard<std::mutex> lk(mu);
+        ready[k] = 1;
+        cv.notify_all();
+    };
     const unsigned workers = static_cast<unsigned>(std::min<uint64_t>(std::max(1u, threads), std::max<uint64_t>(1, n1 + nseg)));
     std::vector<T> sums(workers, 0);
     std::vector<uint64_t> reads(workers, 0), reads3(workers, 0);
@@ -3004,8 +3029,7 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
         T sum = 0;
         uint64_t nr = 0, nr3 = 0;
         PiPairs pairs;
-        for (uint64_t t; (t = next.fetch_add(1, std::memory_order_relaxed)) < t_end;) {
-            if (win) t += n1 + t_off; // a window's phase: its segments only
+        for (uint64_t t; (t = next.fetch_add(1, std::memory_order_relaxed)) < n1 + nseg;) {
             if (t < n1) { // C's leaves p q r of one p: -(pi(v) - b + 2)
                 const uint64_t i = i_c + t, p = C.p[i], b = i + 1;
                 const T X = N / p;
@@ -3026,7 +3050,18 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
                 nr3 += cnt;
                 continue;
             }
-            const uint64_t low = sb[t - n1], high = sb[t - n1 + 1];
+            const uint64_t sg = t - n1, low = sb[sg], high = sb[sg + 1];
+            const PiWindow* win = nullptr; // the segment's window, or the index
+            uint64_t k = 0;
+            if (sg >= phase[1]) {
+                k = static_cast<uint64_t>(std::upper_bound(phase.begin() + 2, phase.end(), sg) - (phase.begin() + 2));
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&] { return ready[k] != 0; });
+                }
+                if (sg == phase[k + 1] && k + 1 < nwin) fill(k + 1, 1); // the next window, by this worker
+                win = &buf[k % 2];
+            }
             const bool by_seg = AC_PI_SEG && low > 0; // the first segment's v < 7 need upto's own count
             if (by_seg) {
                 const uint64_t w0 = low / WORD;
@@ -3060,26 +3095,17 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
             const uint64_t ia = std::max(pi_xs, C.upto(div_cap(N / high, high, x13)));
             const uint64_t ib = low ? std::min(pi_x13, C.upto(std::min(isqrt(N / low), x13))) : pi_x13;
             for (uint64_t i = ia; i < ib; ++i) visit(P[nc + i - pi_xs]);
+            if (win && done[k].fetch_add(1, std::memory_order_acq_rel) + 1 == phase[k + 2] - phase[k + 1]) {
+                std::lock_guard<std::mutex> lk(mu); // a sieving worker may wait for it
+                cv.notify_all();
+            }
         }
         sums[w] += sum;
         reads[w] += nr;
         reads3[w] += nr3;
     };
-    t_end = n1 + phase[1]; // the C1 leaves and the segments on the index
+    if (nwin) fill(0, threads);
     run_workers(workers, work);
-    PiWindow pw;
-    uint64_t pw_base = 0;
-    for (size_t ph = 1; ph + 1 < phase.size(); ++ph) {
-        const uint64_t wa = sb[phase[ph]] / WORD, wb = (sb[phase[ph + 1]] + WORD - 1) / WORD;
-        if (ph == 1) pw_base = C.before(wa);
-        pw.fill(C, wa, wb, pw_base, threads);
-        pw_base += pw.total;
-        win = &pw;
-        t_off = phase[ph];
-        t_end = phase[ph + 1] - phase[ph];
-        next.store(0, std::memory_order_relaxed);
-        run_workers(workers, work);
-    }
     T ac = fixed;
     for (unsigned w = 0; w < workers; ++w) {
         ac += sums[w];
@@ -3310,7 +3336,7 @@ void usage(const char* prog) {
                  "  primecount implements it), cut at y = alpha N^(1/3), N^(1/3) < y <= sqrt(N).\n"
                  "  N accepts k/m/b/g/t suffixes and 1e12 notation, up to 2^104 - 1 (~2.0e31);\n"
                  "  past 2^64 Gourdon's algorithm runs on 128-bit arithmetic. Its memory grows\n"
-                 "  with y: MEM_TEXT.\n"
+                 "  with y (the mu/lpf table, the primes up to y): ~6 GiB at 10^22.\n"
                  "  pi(N) goes to stdout; the breakdown and the times to stderr.\n"
                  "  --lmo, --legendre, --groups and --p2-rec take the other way, pi(N) as\n"
                  "  N - 1 - c(1, N): the composites up to N, by inclusion-exclusion over the\n"
