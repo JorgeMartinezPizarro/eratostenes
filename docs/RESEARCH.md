@@ -3487,6 +3487,33 @@ at 704970-1e20 with --int128, --alpha 3 / 900, -t 1 and --lmo, plus the cap lowe
 read: 83 of 83. Left: the wheel of 2310 (480 entries per 2310 numbers, -22% more) needs every
 reader to want lpf(n) > 11, which Gourdon at small N (p_k = 5, 7) does not.
 
+### D's segments capped per CPU: the P-cores of a hybrid up to 256 KiB, its E-cores 32 (kept, 2026-12-14)
+
+The hybrids kept D's segments at 32 KiB on every core, since four E-cores sieving segments out
+of L1 saturate their shared L2 ([entry](#ds-segments-grow-along-the-sieve-up-to-a-quarter-of-the-l2-32-kib-where-cores-share-an-l2-kept-2026-12-12)).
+On the server (i5-13500, 6 P-cores and 8 E-cores, 20 threads, one run each) larger segments for
+every core won from 1e21: D -0.7% (up to 64 KiB) and -2.7% (128) at 1e21, mean of 2; at 1e22,
+with the AVX2 walk too, -8.6% (128) and -9.7% (256), D 388.9 -> 351.1 s against primecount's
+356.3 at the same y. The gain grows with N: each segment pays a setup per level, and the levels
+grow with y. On the i5-1235U (2 P-cores, 8 E-cores, 12 threads, native, mean of 2 rounds in
+reverse order) they lost at 1e18 and still at 1e20:
+
+| D against 32 KiB everywhere | 1e18 (3.34 s) | 1e20 (49.05 s) |
+|---|---:|---:|
+| the walk (`LMO_VWALK_SET=1`) | +1.6% | +0.1% |
+| up to 128 KiB everywhere | +8.7% | +6.5% |
+| up to 256 KiB everywhere | +8.8% | +6.3% |
+| the walk, up to 256 KiB everywhere | +11.6% | +7.8% |
+| **per CPU: 256 KiB on the P-cores, 32 on the E-cores** | **-2.4%** | **-3.5%** |
+| per CPU, the walk | 0.0% | -1.6% |
+
+So each logical CPU gets its own cap: a quarter of its L2 as a power of 2 from 32 to 256 KiB
+(was up to 128), 32 where its L2 has more logical CPUs on it than its L1d. A chunk's segments
+grow up to the cap of the CPU that takes it (`sched_getcpu`, `GetCurrentProcessorNumberEx`,
+once per chunk; a smaller power of 2 still divides the chunk); the buffers take the largest cap.
+Machines without E-core clusters change only where a quarter of the L2 passes 128 KiB (the
+server's P-cores: 320 KiB). Total at 1e20 on the 1235U 88.11 -> 86.42 s. Checked: `make test`.
+
 ## Open threads
 
 Where the time still goes, and what nothing measured so far has fixed:
@@ -3527,7 +3554,8 @@ Where the time still goes, and what nothing measured so far has fixed:
   confuse with a code effect
   ([entry](#two-power-regimes-on-every-machine-burst-and-sustained-open-2026-10-04)).
 - **count at 1e22-1e23**: the server's 60c7115 round is 1.07x / 1.15x primecount there; on the dev
-  PC (native) 1e22 is 0.92x with the base walk and the 10-byte index, by term A+C 0.71x, B 1.33x,
+  PC (native, 3a4ef19, one run each) 0.74-0.88x from 1e15 to 1e22, rising from 1e19 up: 0.74 /
+  0.78 / 0.82 / 0.85x at 1e19-1e22 (885.3 / 1041.6 s at 1e22). Earlier, 1e22 was 0.92x with the base walk and the 10-byte index, by term A+C 0.71x, B 1.33x,
   D 1.10x ([entry](#count-past-y--231-the-narrow-walk-with-a-base-and-the-reciprocals-past-260-kept-2026-12-12)).
   Swept at 1e22, alpha is flat from 133 to 213, and at primecount's y B is 0.78x of its: D
   (1.08x there) is the term behind
@@ -3535,8 +3563,12 @@ Where the time still goes, and what nothing measured so far has fixed:
   (f0bae90 or later, one run each) is 1.15x: A+C 1146.7 / 1231.1 s (0.93x), B 312.2 / 226.5 s
   (1.38x), D 1617.1 / 1234.0 s (1.31x), total 3100.3 / 2695.3 s, at y = 7.35e9 (alpha 158.4)
   against primecount's 1.25e10 (269.8). B and D sieve up to N / y, 1.7x farther for us: per
-  unit of that range both are ahead, so the server wants a larger alpha than the dev PC (its D
-  has no leaf vectors: AVX-VNNI); an alpha sweep there is the next measurement. On the
+  unit of that range both are ahead. At primecount's y (`--alpha 270`, one run): A+C 1244.1 s
+  (1.01x), B 188.4 s (0.83x), D 1575.9 s (1.28x; 986e9 hard leaves against 754e9, its range 1.7x
+  shorter), total 3040.2 s (1.13x): D is all of the gap, leaf-bound. The server's D has no leaf
+  vectors and no vector walk (the AVX-VNNI gates, set on the 1235U, 2 P-cores to 8 E-cores; the
+  i5-13500 has 6 to 8); primecount's D there filters by AVX2. Next: the gates on the server
+  (`-mno-avxvnni -DLMO_POPC_GROUP_SET=4`, and `-DLMO_VWALK_SET=1`). On the
   hybrids D keeps 32 KiB segments everywhere; choosing per chunk by the CPU it runs on would give
   their P-cores the -3.6%
   ([entry](#ds-segments-grow-along-the-sieve-up-to-a-quarter-of-the-l2-32-kib-where-cores-share-an-l2-kept-2026-12-12)).

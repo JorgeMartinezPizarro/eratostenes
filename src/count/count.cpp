@@ -112,6 +112,9 @@
 #include <immintrin.h>
 #endif
 #include <atomic>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -1059,10 +1062,12 @@ constexpr uint64_t LMO_BLOCK_BYTES = LMO_BLOCK_WORDS * 8;
 // no inner loop per block (whose exit, nearly every block, mispredicts).
 // From 256 to 2048 within 1.5% of each other, 4096 3% slower (i5-11400F, 1e17-1e18).
 constexpr uint64_t LMO_DIRECT_Q = LMO_DIRECT_Q_SET;
-// The largest segment in KiB (segments start at 32 KiB and grow with the
-// chunks): a quarter of cpu0's L2, from 32 to 128 KiB; 32 when some L2 is
-// shared by several cores (a hybrid's E-core cluster), where the cores'
-// segments out of L1 saturate it (0: by the caches).
+// The largest segment in KiB on each logical CPU (segments start at 32 KiB
+// and grow with the chunks; a chunk's grow up to the cap of the CPU that
+// takes it): a quarter of its L2, from 32 to 256 KiB; 32 where the L2 is
+// shared by more logical CPUs than the L1d (a hybrid's E-core cluster), where
+// the cores' segments out of L1 saturate it. LMO_SEG_MAX_KIB_SET: one cap
+// for every CPU (0: by the caches).
 #ifndef LMO_SEG_MAX_KIB_SET
 #define LMO_SEG_MAX_KIB_SET 0
 #endif
@@ -1072,16 +1077,48 @@ inline std::string seg_range(const LmoStats& L) {
     if (L.seg_max_bytes > L.seg_bytes) s += " to " + std::to_string(L.seg_max_bytes / 1024);
     return s;
 }
-inline uint64_t lmo_seg_max_kib() {
+inline const std::vector<uint64_t>& lmo_seg_caps_kib() { // per logical CPU; empty: undetected
+    static const std::vector<uint64_t> caps = [] {
+        std::vector<uint64_t> v;
+        const CpuCacheTopology topo = detect_cpu_cache_topology();
+        for (size_t cpu = 0; cpu < topo.l1_sharers.size(); ++cpu) {
+            const CpuCacheInfo l2 = detect_cpu_cache_info(static_cast<int>(cpu), 2);
+            uint64_t k = 32;
+            if (LMO_SEG_MAX_KIB_SET) k = LMO_SEG_MAX_KIB_SET;
+            else if (!(topo.l1_sharers[cpu] > 0 && l2.sharers > topo.l1_sharers[cpu]))
+                while (2 * k <= std::min<uint64_t>(l2.total_bytes / 1024 / 4, 256)) k *= 2;
+            v.push_back(k);
+        }
+        return v;
+    }();
+    return caps;
+}
+inline uint64_t lmo_seg_max_kib() { // the largest cap: the segments' buffers
     if (LMO_SEG_MAX_KIB_SET) return LMO_SEG_MAX_KIB_SET;
-    const CpuCacheTopology topo = detect_cpu_cache_topology();
-    for (size_t cpu = 0; cpu < topo.l1_sharers.size(); ++cpu)
-        if (topo.l1_sharers[cpu] > 0 && detect_cpu_cache_info(static_cast<int>(cpu), 2).sharers > topo.l1_sharers[cpu])
-            return 32;
-    const uint64_t l2 = detect_cpu_cache_info(0, 2).total_bytes / 1024 / 4;
-    uint64_t k = 32;
-    while (2 * k <= std::min<uint64_t>(l2, 128)) k *= 2;
-    return k;
+    const std::vector<uint64_t>& caps = lmo_seg_caps_kib();
+    return caps.empty() ? 32 : *std::max_element(caps.begin(), caps.end());
+}
+// The logical CPU the calling thread runs on (as the cache topology numbers
+// them), or -1.
+inline int current_cpu() {
+#if defined(_WIN32)
+    PROCESSOR_NUMBER pn;
+    GetCurrentProcessorNumberEx(&pn);
+    return pn.Group * 64 + pn.Number;
+#elif defined(__linux__)
+    return sched_getcpu();
+#else
+    return -1;
+#endif
+}
+// The cap of the CPU the calling thread runs on, in KiB: the smallest one
+// when that CPU is unknown.
+inline uint64_t lmo_seg_cap_here_kib() {
+    const std::vector<uint64_t>& caps = lmo_seg_caps_kib();
+    if (caps.empty()) return 32;
+    const int cpu = current_cpu();
+    if (cpu >= 0 && static_cast<size_t>(cpu) < caps.size()) return caps[static_cast<size_t>(cpu)];
+    return *std::min_element(caps.begin(), caps.end());
 }
 // Direct crossing by whole turns of the wheel: the eight multiples of a turn
 // at their offsets, held in registers (1), or each from the table (0).
@@ -2142,12 +2179,11 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
             while ((end - at) % g) g /= 2; // the last chunk
             bounds.push_back(end);
             chunk_g.push_back(g);
-            r.segments += (end - at) / g;
         }
         const uint64_t nchunks = bounds.size() - 1;
         r.chunks = nchunks;
         std::vector<T> chunk_sum(nchunks, 0);
-        std::vector<uint64_t> chunk_hard(nchunks, 0);
+        std::vector<uint64_t> chunk_hard(nchunks, 0), chunk_segs(nchunks, 0);
         std::vector<uint64_t> acc(nchunks * nl, 0), sgn(nchunks * nl, 0);
         // E for the hyperbola's queries at G, H and U (the chunks, below).
         auto E = [&](const HardLevel& h, uint64_t t) { // Phi(t) - M(t), q^2 <= t < q^3
@@ -2193,7 +2229,14 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                     next_v[l] = UINT64_MAX;
                 };
                 for (uint64_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < nchunks;) {
-                    const uint64_t s_begin = bounds[k], s_end = bounds[k + 1], g = chunk_g[k];
+                    const uint64_t s_begin = bounds[k], s_end = bounds[k + 1];
+                    // At most this CPU's cap: a smaller power of 2 still divides the chunk.
+                    uint64_t g = chunk_g[k];
+                    if (g > 1) {
+                        const uint64_t cap = lmo_seg_cap_here_kib() * 8192;
+                        while (g > 1 && g * S0 > cap) g /= 2;
+                    }
+                    chunk_segs[k] = (s_end - s_begin) / g;
                     const uint64_t S = g * S0, W = S / 64, SB = S / 8; // bits, words, bytes (turns of 30) per segment
                     uint64_t* const A = &acc[k * nl];
                     uint64_t* const G = &sgn[k * nl];
@@ -2754,6 +2797,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
         for (uint64_t k = 0; k < nchunks; ++k) {
             phi += chunk_sum[k];
             r.hard += chunk_hard[k];
+            r.segments += chunk_segs[k];
             r.hyp_events += chunk_ev[k];
             for (uint64_t l = 0; l < nl; ++l) {
                 if (L[l].hu) {
