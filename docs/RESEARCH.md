@@ -3350,6 +3350,83 @@ low at 173-180 (-2%), and the peak grows ~1 GiB per +40 of alpha, which counts a
 default): A+C 398.2 / 545.6 s (0.73x), B 54.9 / 70.2 s (0.78x), D 473.3 / 438.2 s (1.08x). B's
 1.33x at the default was the cut, not the code; D is the term behind.
 
+### D's hyperbola: the sums by a falling pi, the events by the segment's word counts (kept, 2026-12-13)
+
+First whether it pays at all: native, dev PC, 1e22, D alone, `LMO_HYPERBOLA=0` 614.2 s against
+487.9 s with it. Its sums before the workers (2 pi(X / n) + pi(X / (n q)) over the primes n in (G,
+H]) read pi at quotients that only fall: `PiDown` keeps the count index's word under the current v
+and its count, so a read within it is one mask from a table of 240 (`W240`) and one popcount;
+`Counter::upto`'s division, its table and the block count come with a new word only
+(`LMO_HYP_DESC_SET`). Timed alone at 1e22: 55.3 -> 38.3 s. The events (`LMO_HYP_EV_SET`): per visit
+the set bits before each word of the segment once (`pw`), so an event's Phi is one popcount; pi(t)
+from the index's word of the same wheel index; t / q by q's reciprocal; pi(isqrt t) from up to
+four prime squares when the visit's t span few of them, else `isqrt52` (a double square root,
+corrected by one each way) and the index. D alone at 1e22, alternating, two rounds each: 444.1 /
+414.0 s against 459.0 / 444.9 s, -5% on the means (429 against 452 s), D equal; the same binary
+spreads up to 10% from run to run there. `isqrt52` and the prime squares on their own, WSL perf
+stat at 1e20, D alone, 3 rounds: cycles -1.0%, instructions -0.6%. Tried and lost on the same
+A/B: the counter blocks at 32 words (+0.2% cycles, +1.8% instructions) and 16 (+2.3%, +7.0%).
+
+### D at 1e21: where the cycles go (measured, 2026-12-13)
+
+WSL perf, cycles:u, D alone (alpha 215), the samples by count.cpp line: the leaves' counting
+(`vstep`, `lv_count`, the per-leaf loop) ~37%, the crossing-off ~14%, the hyperbola's sums ~10%
+and its events ~9% (the square root 2.2%), `leaf_bits` ~8%, the gathering ~7%, `mu_lpf_table` ~3%.
+perf stat at 1e20: 0.39 branch misses per leaf (~7% of the cycles), ~150 instructions per leaf at
+an IPC of 1.58 per thread: D is bound by its instructions, not by mispredicts.
+
+### D's batches: A[l] once per batch, exact for any N / y (kept, 2026-12-13)
+
+A batch (up to 127 leaves) added each leaf's signed phi = A[l] (the chunk's segments before) plus
+its count, mod 2^64: exact while 127 terms below N / y stay below 2^63, false past N / y ~ 7e16
+(~1e27 with the default alpha). Now the counts within the chunk (below 2^23) add up signed, and
+A[l] comes once per batch times the batch's sign sum, nb + 2 gn with gn the sum of the leaves'
+negative masks: one add per leaf where the sign count `G[l]` needs took an xor, a subtract and an
+add. WSL perf stat, 1e20, D alone, 4 rounds alternating: cycles 1.3895e12 -> 1.3548e12 (-2.5%),
+instructions 2.1950e12 -> 2.1344e12 (-2.8%), D equal in all 8.
+
+### count up to 2^104: the 64-bit walls, and the count index by windows past max(y, N^(3/8)) (kept, 2026-12-13)
+
+The ceiling was 10^24, set on the reasoning that every quotient N / x stays below 2^64. An audit
+of every division of N (and the sums it feeds) found that false well before: divq faults from
+1.42e23 (A's primes with a leaf in an A + C segment, N / high / high and isqrt(N / low)), from
+6.4e23 (C's X = N / p at the default alpha, 1.3e23 at y = sqrt(N)), at 4.9e25 (`list_to` and A's
+X), at 1.15e27 and 7.9e28 (Sigma's N / (p y) and N / p^2); C1's 64-bit sum wraps from ~7e28; N / y
+(B's sieve range, D's v) must stay within the sieve's `MAX_LIMIT` (alpha 1 passes it at 7.9e28);
+and D's batches (entry above) from ~1e27. All fixed: A + C keeps X in 128 bits and, where it
+passes 2^64, reads pi(X / p_j) by `div_fp` (a double division corrected by one, exact for
+quotients below 2^52) from the segment's pair table or the index; C1 adds in T; the segment's A
+range, `list_to` and Sigma divide in 128 bits or by (N / y) / p, with no product p y or p^2; y is
+raised past N / MAX_LIMIT. The ceiling is now 2^104 - 1 (~2.0e31), where A + C's quotients (up
+to sqrt(N)) reach 2^52. `AC_WIDE_BITS_SET=40` sends A + C down the wide path from X = 2^40, to
+test it at small N.
+
+The count index (10 bytes per 240 numbers) up to sqrt(N) would be 41.7 TB at 1e30, most of the
+memory. Gourdon reads pi from it past max(y, N^(3/8)) (`list_to`, where the primes listed end)
+only in A + C's segments, in B's checkpoints and walk, and at sqrt(N); so its index now stops at
+`list_to` or 2^30 (45 MiB, `PI_INDEX_MIN_SET`), whichever is larger, and past it (from N ~
+1.15e18): A + C runs its segments in windows of the index sieved as it goes
+(`PiWindow`, 2^24 words, ~4e9 numbers, by the base sieve's own range function
+`sieve_bitmap_range`), one parallel step per window, with the C1 leaves and the segments below
+the window in the first; B takes its chunks' first pi from one sweep of windows (`pi_points`),
+and each chunk walks its primes down from blocks sieved below the current word (8 words per
+crossing-off prime, 2^15 to 2^23); pi(sqrt(N)) comes from one sweep. The other modes and the
+self-tests keep the whole index. `PI_WINDOW_WORDS_SET` forces small windows and
+`COUNT_CHECK_UPTO=1` makes every pi read past the index throw: with windows of 1024 words from
+480 on, the check on and the wide path from 2^40, pi(N) exact from 7e5 to 1e20 (`--alpha` 3, 20,
+900, `--int128`, `-t 1`), and `make test`. They found a read past the index (C's reflected range
+read pi(X / hi) even when empty, c0 = hi, harmless with the whole index) and, below N ~ 1e6, a
+first window starting at 0, whose segment needs `upto`'s own count of 2, 3 and 5: hence the floor.
+
+@M22@
+
+At 1e30 (alpha 397, y = 3.97e12) the peak is now the y-sized tables: the mu/lpf table 4.2 TB,
+the primes listed 1.1 TB, D's tiers and A + C's reciprocals (not held together) 1-2 TB, the index
+up to y 0.17 TB: ~7-8 TB, against ~48 TB with the whole index. The time, by the measured x4.3 per
+decade from 1e22 to 1e23 on the server (2999 s at 1e23): ~8e7 s, ~2.6 years. Past ~1.2e24 every
+D level has N / q >= 2^64, so the hyperbola (-20% of D at 1e22) is off there; its reads (t <= y)
+would take `div_fp` the same way.
+
 ## Open threads
 
 Where the time still goes, and what nothing measured so far has fixed:

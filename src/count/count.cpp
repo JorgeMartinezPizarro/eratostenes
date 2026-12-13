@@ -13,7 +13,7 @@
 // whose quotients, at most sqrt(N), stay exact below 2^52. That sets the
 // ceiling, COUNT_MAX = 2^104 - 1 (~2.0e31); the RAM binds long before: the
 // y-sized tables (the mu/lpf table, 4 bytes per number coprime to 30, D's
-// tiers, the reciprocals, the primes listed), ~11 TB at 10^30 with the
+// tiers, the reciprocals, the primes listed), ~7-8 TB at 10^30 with the
 // default alpha. With N below 2^64, y is capped at INT32_MAX (cut_y): the
 // hard leaves' fast division takes 31-bit divisors, and y <= sqrt(N) < 2^32
 // there anyway. Past 2^64 y may reach sqrt(N): the base-prime list holds
@@ -248,7 +248,7 @@ constexpr bool WIDE = std::is_same_v<T, u128>;
 // The largest N: A + C's reads past X = 2^64 divide in floating point
 // (div_fp), exact for quotients below 2^52, and its quotients reach sqrt(N).
 // Every other quotient stays below 2^64 or in 128 bits (see the top). Memory
-// binds well before: ~11 TB at 10^30 with the default alpha.
+// binds well before: ~7-8 TB at 10^30 with the default alpha.
 constexpr u128 COUNT_MAX = (u128{1} << 104) - 1;
 
 uint64_t icbrt(u128 n) {
@@ -676,6 +676,13 @@ struct PiWindow {
 #ifndef PI_WINDOW_WORDS_SET
 #define PI_WINDOW_WORDS_SET 0
 #endif
+// Gourdon's index reaches at least this far (2^30 numbers, 45 MiB): windows
+// only past it, from sqrt(N) > 2^30 (N > ~1.15e18). Lower only to test the
+// windows at small N; at least two words, so that a window never starts at 0.
+#ifndef PI_INDEX_MIN_SET
+#define PI_INDEX_MIN_SET (uint64_t{1} << 30)
+#endif
+static_assert(PI_INDEX_MIN_SET >= 480, "the windows start past the index's first word");
 static_assert(PI_WINDOW_WORDS_SET % PI_BLOCK == 0, "a window holds whole blocks");
 inline uint64_t pi_window_words(const Counter& C, unsigned threads) {
     if (PI_WINDOW_WORDS_SET) return PI_WINDOW_WORDS_SET;
@@ -3543,12 +3550,13 @@ int main(int argc, char** argv) {
 
     // The sieve of every prime up to sqrt(N). Gourdon lists them only up to
     // max(y, N^(3/8)), the largest prime it reads by index (A's q <= sqrt(N /
-    // p), p > N^(1/4)), and keeps the count index only that far: A + C and B
-    // read the rest from windows (PiWindow), pi(sqrt(N)) from one sweep of
-    // them. The other modes, and the self-tests, keep it up to sqrt(N).
+    // p), p > N^(1/4)), and keeps the count index only that far (at least
+    // PI_INDEX_MIN_SET): A + C and B read the rest from windows (PiWindow),
+    // pi(sqrt(N)) from one sweep of them. The other modes, and the self-tests,
+    // keep it up to sqrt(N).
     auto t0 = std::chrono::steady_clock::now();
     const uint64_t list_to = gourdon ? std::min(sq, std::max(y, isqrt(n / std::max<uint64_t>(1, isqrt(sq))))) : sq;
-    const uint64_t index_to = gourdon && !selftest_pi && !stream_sigma ? list_to : sq;
+    const uint64_t index_to = gourdon && !selftest_pi && !stream_sigma ? std::min(sq, std::max<uint64_t>(list_to, PI_INDEX_MIN_SET)) : sq;
     Counter C;
     C.limit = index_to;
     C.top = sq;
@@ -3586,8 +3594,9 @@ int main(int argc, char** argv) {
         C.blk.pop_back();
     }
     C.pi_top = index_to < sq ? pi_points(C, {sq}, threads)[0] : C.upto(sq);
-    std::fprintf(stderr, "  sieve up to %s (eratostenes base sieve): %s primes, listed and indexed up to %s   %.3fs\n",
-                 thousands(sq).c_str(), thousands(C.pi_top).c_str(), thousands(list_to).c_str(), seconds_since(t0));
+    std::fprintf(stderr, "  sieve up to %s (eratostenes base sieve): %s primes, listed up to %s, indexed up to %s   %.3fs\n",
+                 thousands(sq).c_str(), thousands(C.pi_top).c_str(), thousands(list_to).c_str(), thousands(index_to).c_str(),
+                 seconds_since(t0));
 
     if (selftest_pi) return run_selftest_pi(C, sq, threads) ? 0 : 1;
     if (stream_sigma) {
