@@ -115,6 +115,21 @@ inline uint64_t base_window_bytes(uint64_t limit) {
     return w;
 }
 
+// The crossing-off primes for numbers up to limit: past the pre-sieve's
+// largest, up to isqrt(limit), from a plain odd sieve of [3, isqrt(limit)].
+inline std::vector<uint64_t> base_crossing_primes(uint64_t limit, const Presieve& presieve) {
+    const uint64_t presieve_max = presieve.self_k.empty() ? 0 : wheel_number(presieve.max_self_k);
+    const uint64_t root = isqrt(limit);
+    std::vector<uint64_t> sp;
+    std::vector<uint8_t> comp(root / 2 + 1, 0); // comp[i]: the odd number 2i+1
+    for (uint64_t p = 3; p <= root; p += 2) {
+        if (comp[p / 2]) continue;
+        if (p > presieve_max && p >= FIRST_WHEEL_PRIME) sp.push_back(p);
+        for (uint64_t m = p * p; m <= root; m += 2 * p) comp[m / 2] = 1;
+    }
+    return sp;
+}
+
 // The base primes up to limit, sieved into the wheel bitmap itself, one window
 // at a time: the pre-sieve fill marks the multiples of 7..163 (and leaves
 // those primes themselves alone, see Presieve::self_k), then every prime from
@@ -130,32 +145,25 @@ inline uint64_t base_window_bytes(uint64_t limit) {
 // the part start) never overflows -- the bitmap passes 2 GiB once sqrt(N)
 // passes ~6e10 (N ~ 4e21). See
 // docs/RESEARCH.md#the-base-prime-sieve-by-whole-mod-30-turns-in-64-kib-windows-kept-2026-12-02.
-inline BasePrimes sieve_base_primes(uint64_t limit, const Presieve& presieve, unsigned threads = 1) {
-    BasePrimes b;
-    b.limit = limit;
-    b.k_end = wheel_count_upto(limit);
-    b.bits.assign((b.k_end + 63) / 64, 0);
-    for (uint64_t p : WHEEL_PRIMES) b.count += p <= limit;
-
-    if (limit >= FIRST_WHEEL_PRIME) {
-        // The crossing-off primes: past the pre-sieve's largest, up to
-        // isqrt(limit), from a plain odd sieve of [3, isqrt(limit)].
-        const uint64_t presieve_max = presieve.self_k.empty() ? 0 : wheel_number(presieve.max_self_k);
-        const uint64_t root = isqrt(limit);
-        std::vector<uint64_t> sp;
-        {
-            std::vector<uint8_t> comp(root / 2 + 1, 0); // comp[i]: the odd number 2i+1
-            for (uint64_t p = 3; p <= root; p += 2) {
-                if (comp[p / 2]) continue;
-                if (p > presieve_max && p >= FIRST_WHEEL_PRIME) sp.push_back(p);
-                for (uint64_t m = p * p; m <= root; m += 2 * p) comp[m / 2] = 1;
-            }
-        }
-
+// The wheel indices [k_begin, k_stop) sieved into out, (k_stop - k_begin + 63)
+// / 64 words, set bit = prime (not the number 1), the bits past k_stop clear;
+// k_begin a multiple of 64, sp = base_crossing_primes of the range's last
+// number or of any larger limit (the primes past its root are skipped).
+// sieve_base_primes's bitmap is the range from 0; count's windows of its index
+// past list_to are later ones.
+inline void sieve_bitmap_range(uint64_t k_begin, uint64_t k_stop, const Presieve& presieve,
+                               const std::vector<uint64_t>& sp, unsigned threads, uint64_t* out) {
+    const uint64_t nwords = (k_stop - k_begin + 63) / 64;
+    const uint64_t limit = wheel_number(k_stop - 1);
+    if (limit < FIRST_WHEEL_PRIME) {
+        std::memset(out, 0, nwords * 8);
+        return;
+    }
+    {
         const uint64_t W = base_window_bytes(limit);        // window bytes
         const uint64_t HALF = W / 2;
         const uint64_t WK = W * 8;                          // window wheel indices (bits)
-        const uint64_t total_k = b.bits.size() * 64;
+        const uint64_t total_k = nwords * 64;
         const uint64_t windows = (total_k + WK - 1) / WK;
         // Each part at most PART_CAP bytes (DenseState's pos is 32-bit, relative
         // to the part), and at least `threads` parts for parallelism when the
@@ -166,8 +174,8 @@ inline BasePrimes sieve_base_primes(uint64_t limit, const Presieve& presieve, un
         const uint64_t win_per_part = std::min(want, cap_win);
         const uint64_t parts = (windows + win_per_part - 1) / win_per_part;
         auto run = [&](uint64_t t) {
-            const uint64_t k_lo = t * win_per_part * WK;
-            const uint64_t k_hi = std::min(total_k, (t + 1) * win_per_part * WK);
+            const uint64_t k_lo = k_begin + t * win_per_part * WK;
+            const uint64_t k_hi = k_begin + std::min(total_k, (t + 1) * win_per_part * WK);
             // Each prime's first hit at or past the part's start (and its
             // square). A turn wholly inside the part starts at its base: the
             // hits before the first one are multiples p*m with m < p, composite
@@ -229,10 +237,10 @@ inline BasePrimes sieve_base_primes(uint64_t limit, const Presieve& presieve, un
                 erat::cross_turns_class<6>(s, bytes, hi[6].data(), hi[6].data() + hi[6].size(), bytes);
                 erat::cross_turns_class<7>(s, bytes, hi[7].data(), hi[7].data() + hi[7].size(), bytes);
                 if (k == 0) win[0] |= 1; // the number 1
-                uint64_t* const out = b.bits.data() + k / 64;
-                for (uint64_t w = 0; w < count / 64; ++w) out[w] = ~win[w];
-                if (k + count == total_k && (b.k_end & 63)) // past limit in the last word
-                    out[count / 64 - 1] &= (uint64_t{1} << (b.k_end & 63)) - 1;
+                uint64_t* const o = out + (k - k_begin) / 64;
+                for (uint64_t w = 0; w < count / 64; ++w) o[w] = ~win[w];
+                if (k + count == k_begin + total_k && (k_stop & 63)) // past limit in the last word
+                    o[count / 64 - 1] &= (uint64_t{1} << (k_stop & 63)) - 1;
             }
         };
         const uint64_t workers = std::min<uint64_t>(std::max(1u, threads), parts);
@@ -250,6 +258,20 @@ inline BasePrimes sieve_base_primes(uint64_t limit, const Presieve& presieve, un
             for (auto& th : pool) th.join();
         }
     }
+}
+
+// capacity: words to reserve for the bitmap, so a caller may reshape it in
+// place (count's index) without a copy.
+inline BasePrimes sieve_base_primes(uint64_t limit, const Presieve& presieve, unsigned threads = 1,
+                                    uint64_t capacity = 0) {
+    BasePrimes b;
+    b.limit = limit;
+    b.k_end = wheel_count_upto(limit);
+    b.bits.reserve(std::max(capacity, (b.k_end + 63) / 64));
+    b.bits.assign((b.k_end + 63) / 64, 0);
+    for (uint64_t p : WHEEL_PRIMES) b.count += p <= limit;
+    if (limit >= FIRST_WHEEL_PRIME)
+        sieve_bitmap_range(0, b.k_end, presieve, base_crossing_primes(limit, presieve), threads, b.bits.data());
 
     b.rank.assign(b.bits.size() / BasePrimes::RANK_WORDS + 1, 0);
     uint64_t r = 0;

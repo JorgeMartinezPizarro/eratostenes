@@ -3259,6 +3259,97 @@ Native Windows, dev PC, 1e20, same alpha (mean of 2): D 30.47 s against primecou
 total 55.68 s against 70.36 s: D 0.95x, total 0.79x (1.11x and 0.86x with the growing segments
 alone, 1.19x and 0.89x before them).
 
+### count past y = 2^31: the narrow walk with a base, and the reciprocals past 2^60 (kept, 2026-12-12)
+
+The user's i5-13500 (20 threads, 62.6 GiB) at 60c7115 against primecount 9.1, one run each: 1e19
+0.91x, 1e20 0.99x, 1e21 1.03x, 1e22 1.07x (695.9 s against 650.4 s), 1e23 1.15x (2998.8 s against
+2613.3 s), from 1.73x at 1e23 with y capped. His Core Ultra 7 255HX (32 GiB, b517c00): 1e22 1.11x
+(496.1 s against 445.6 s); 1e23 paged (below). Native Windows on the dev PC, 60c7115, by term
+against `primecount -s`: 1e21 A+C 82.1 / 130.5 s, B 19.9 / 18.9, D 120.3 / 116.4, total 226 / 267
+(0.85x); 1e22 A+C 375.3 / 545.6, B 91.1 / 70.2, D 515.9 / 438.2, total 994.8 / 1056.7 (0.94x).
+
+The default alpha asks y above 2^31 - 1 from ~5e21 (2.87e9 at 1e22), and the narrow walk (n in 32
+bits, `leaf_bits`, the gathering) needed y <= INT32_MAX: past it every level walked wide, one
+divq per leaf. Now, past it, a leaf's n is stored as a 32-bit offset past nb0, the first number of
+the lowest word the level's walk visits in the chunk (the words walked must span fewer than 2^32
+numbers, else that walk is wide). `leaf_bits` takes N / p as a double and as its low 64 bits: the
+remainder x - q d lies in (-d, 2d), exact from the low bits, so the levels with N / p >= 2^63 (p
+< 108 at 1e21) walk narrow too. The base is chosen once per run (`phi_lmo<T, NBASE>`): below y =
+2^31 the walk is the old one. N / p as a double is taken per walk; as a `HardLevel` field it cost
+the Mac 2015 D +0.6% (47.17 -> 48.04 s with it, 47.74 s without, means of 3 at 2e19).
+
+| machine | N, y | D before | D after | total |
+|---|---|---:|---:|---:|
+| Mac 2015 | 2e19, alpha 1620 (y = 4.40e9) | 413.5 s | 304.3 s (-26.4%) | 581.3 -> 471.9 s (-18.8%) |
+| dev PC, native | 1e22, default (y = 2.87e9) | 515.9 s | 481.6 s (-6.7%) | 994.8 -> 970.1 s |
+
+(One run each; 970.1 s is 0.92x primecount's 1056.7 s, with the index below.) pi checked against
+primecount at both, and at 625..3e18 against the old binary in every form (`--int128`, `-t 1`).
+
+The reciprocals (`Recips`): `sum_pi_quot` fell back to the divider when X >= 2^60 (`RECIP_BITS`),
+i.e. for p < N / 2^60 (8674 at 1e22, 86736 at 1e23). Past 2^60 the same product overshoots n / p
+by less than n / 2^s < 1, so the quotient is exact or one too large, and n - q p (wrapping) >= p
+says which (`recip_quot<true>`). 16 M random n in [2^60, 2^64): 2,274,232 raw quotients one too
+large, none wrong after. Below 2^60 nothing changes (Mac 2015 D 47.17 / 47.16 s at 2e19, 31.04 /
+31.02 s at 1e19, HEAD / this).
+
+### count: the count index at 10 bytes per 240 numbers (kept, 2026-12-12)
+
+The count index held per 64-bit word of the bitmap the primes before it and the word itself (16
+bytes per 240 numbers, 19.6 GiB at 1e23), copied from the base sieve's bitmap (both held at
+startup). The server's 1e23 took over 30 GB (the user); the 255HX's 32 GiB paged. Now the bitmap
+itself is moved in (the sieve reserves its sentinel word), with per word the primes before it
+within its block of 1024 words in 16 bits and per block those before it: 10 bytes per 240
+numbers, 12.3 GiB at 1e23. The hyperbola's sums (their reciprocals, 2.9 GiB at 1e23) now run
+before D's candidate tiers are built (2.1 GiB): never held together. Measured at 1e22 (native,
+peak working set / peak commit): 12.11 / 13.11 GiB -> 8.85 / 9.83 GiB. From the layouts, 1e23
+goes from ~34 GiB to ~25 GiB (index 12.3, mu/lpf 7.3, primes 2.5, then the larger of the
+reciprocals and the tiers).
+
+pi(v) now reads two lines (the 16-bit count and the word) and a block count that stays cached.
+Native, dev PC, 1e20, 5 rounds in alternating order: A+C +0.5%, B +0.4%, D +0.35%, total +0.05%,
+the sieve step -0.17 s (no copy). Two rounds at 1e21 with the old binary always first had shown
+A+C and B +2..+4.6%; B barely reads the index. Mac 2015, 2e19: the hyperbola's sums (timed) 3.13
+-> 3.41 s, D +1.2% with the base walk; i5-1235U, 2e19: A+C +2.2%, D +0.6%, total +0.8%.
+
+Tried and lost, all at 2e19 on the Mac 2015 (hyperbola's sums against 3.13 s) unless said: 7
+words per 64-byte line after the count before the line (9.1 bytes, one line, up to 7 masked
+popcounts per pi(v)): sums 9.65 s, D +18%, 1235U D +18%. 6 words per line after the count before
+the line and, in 9-bit fields, before each word within it (10.7 bytes, one line, one popcount, a
+division by 6 and a variable shift): sums 5.23 s, D +6.4%; 1235U A+C +11%, D +6.6%; dev PC 1e21
+total +5.1%. The 10-byte index with its words prefetched 16 quotients ahead in the reciprocal
+sums: sums 4.93 s, 1235U A+C +9%, D +3%. The sums are bound by the instructions per pi(v), not by
+its misses: whatever is added per read costs in proportion.
+
+At 1e21 (native, the current tree, one run each) alpha 143 (y = 1.43e9) against the default 110:
+B 20.5 -> 15.2 s, A+C and D level (85.4, 121.2 s), total 226.0 s against 226.1-232.2; alpha 176:
+B 12.9 s, A+C 91.1 s, total 232.2 s. primecount's y is 1.4-1.6x ours at 1e21-1e22.
+
+### count: alpha at 1e22, flat from 133 to 213 (measured, 2026-12-13)
+
+Native, dev PC, 12 threads, the tree of the two entries above, one run each, against the default
+133.1 (`alpha_gourdon`); peak commit per run (`--` not sampled):
+
+| alpha | y | A+C | B | D | total | peak commit |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 2.15e9 | 360.2 s | 113.9 s | 483.2 s | 965.5 s | 7.9 GiB |
+| 133.1 | 2.87e9 | 363.6 s | 90.0 s | 471.2 s | 934.4 s | 9.8 GiB |
+| 160 | 3.45e9 | 376.9 s | 73.8 s | 471.7 s | 933.4 s | 10.4 GiB |
+| 165 | 3.55e9 | 377.4 s | 71.3 s | 469.9 s | 929.8 s | -- |
+| 173 | 3.73e9 | 379.1 s | 68.2 s | 462.7 s | 921.6 s | 10.8 GiB |
+| 180 | 3.88e9 | 385.4 s | 65.3 s | 461.6 s | 924.3 s | 11.0 GiB |
+| 190 | 4.09e9 | 387.8 s | 61.5 s | 464.6 s | 926.3 s | 11.2 GiB |
+| 213 | 4.59e9 | 398.2 s | 54.9 s | 473.3 s | 939.7 s | 11.9 GiB |
+| 250 | 5.39e9 | 420.4 s | 46.6 s | 484.0 s | 965.9 s | 12.8 GiB |
+
+The total stays within 2% from 133 to 213, lowest at 165-190 (-0.5..-1.4%); 100 and 250 are
++3.3% / +3.4%. The same binary at the default gave 970.1 s earlier the same day, so one run's spread is
+larger than the low: the default is kept. A larger y moves time from B to A+C, D has a shallow
+low at 173-180 (-2%), and the peak grows ~1 GiB per +40 of alpha, which counts at 1e23 on a
+32 GiB machine. At primecount's y (alpha 213 against its 207.6; primecount 9.1 native, its
+default): A+C 398.2 / 545.6 s (0.73x), B 54.9 / 70.2 s (0.78x), D 473.3 / 438.2 s (1.08x). B's
+1.33x at the default was the cut, not the code; D is the term behind.
+
 ## Open threads
 
 Where the time still goes, and what nothing measured so far has fixed:
@@ -3298,13 +3389,15 @@ Where the time still goes, and what nothing measured so far has fixed:
   server and the laptops, not on the dev PC, which short A/B windows can
   confuse with a code effect
   ([entry](#two-power-regimes-on-every-machine-burst-and-sustained-open-2026-10-04)).
-- **count's D past 2^64**: ahead of primecount's at 1e20 (0.95x, native Windows, dev PC) with the
-  growing segments and the narrow walk
-  ([entry](#d-past-264-the-narrow-walk-at-the-levels-with-n--p-below-263-kept-2026-12-12)). Still
-  wide: the levels with N / p >= 2^63 (p < 108 at 1e21) and every level once y passes 2^31 - 1
-  (the default alpha does from ~5e21); the hyperbola's sums before the workers grew 0.68 ->
-  2.92 s from 1e19 to 1e20 (WSL). On the hybrids D keeps 32 KiB segments everywhere; choosing per
-  chunk by the CPU it runs on would give their P-cores the -3.6%
+- **count at 1e22-1e23**: the server's 60c7115 round is 1.07x / 1.15x primecount there; on the dev
+  PC (native) 1e22 is 0.92x with the base walk and the 10-byte index, by term A+C 0.71x, B 1.33x,
+  D 1.10x ([entry](#count-past-y--231-the-narrow-walk-with-a-base-and-the-reciprocals-past-260-kept-2026-12-12)).
+  Swept at 1e22, alpha is flat from 133 to 213, and at primecount's y B is 0.78x of its: D
+  (1.08x there) is the term behind
+  ([entry](#count-alpha-at-1e22-flat-from-133-to-213-measured-2026-12-13)). The server's and the
+  255HX's terms are unmeasured. On the
+  hybrids D keeps 32 KiB segments everywhere; choosing per chunk by the CPU it runs on would give
+  their P-cores the -3.6%
   ([entry](#ds-segments-grow-along-the-sieve-up-to-a-quarter-of-the-l2-32-kib-where-cores-share-an-l2-kept-2026-12-12)).
 - **count at 1e15-1e16 on the 20-thread hybrids**: the i5-13500 (Linux) and the 255HX (Windows),
   b517c00, are 1.28x primecount at 1e15 (12-18 ms behind) and 1.05-1.13x at 1e16, level from 1e17
