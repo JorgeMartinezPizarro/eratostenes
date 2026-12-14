@@ -1077,26 +1077,32 @@ inline std::string seg_range(const LmoStats& L) {
     if (L.seg_max_bytes > L.seg_bytes) s += " to " + std::to_string(L.seg_max_bytes / 1024);
     return s;
 }
-inline const std::vector<uint64_t>& lmo_seg_caps_kib() { // per logical CPU; empty: undetected
-    static const std::vector<uint64_t> caps = [] {
-        std::vector<uint64_t> v;
+struct LmoCpu {
+    uint64_t seg_kib = 32; // the cap
+    bool shared_l2 = true; // an L2 with more logical CPUs on it than its L1d (an E-core cluster)
+};
+inline const std::vector<LmoCpu>& lmo_cpus() { // per logical CPU; empty: undetected
+    static const std::vector<LmoCpu> cpus = [] {
+        std::vector<LmoCpu> v;
         const CpuCacheTopology topo = detect_cpu_cache_topology();
         for (size_t cpu = 0; cpu < topo.l1_sharers.size(); ++cpu) {
             const CpuCacheInfo l2 = detect_cpu_cache_info(static_cast<int>(cpu), 2);
-            uint64_t k = 32;
-            if (LMO_SEG_MAX_KIB_SET) k = LMO_SEG_MAX_KIB_SET;
-            else if (!(topo.l1_sharers[cpu] > 0 && l2.sharers > topo.l1_sharers[cpu]))
-                while (2 * k <= std::min<uint64_t>(l2.total_bytes / 1024 / 4, 256)) k *= 2;
-            v.push_back(k);
+            LmoCpu c;
+            c.shared_l2 = topo.l1_sharers[cpu] > 0 && l2.sharers > topo.l1_sharers[cpu];
+            if (LMO_SEG_MAX_KIB_SET) c.seg_kib = LMO_SEG_MAX_KIB_SET;
+            else if (!c.shared_l2)
+                while (2 * c.seg_kib <= std::min<uint64_t>(l2.total_bytes / 1024 / 4, 256)) c.seg_kib *= 2;
+            v.push_back(c);
         }
         return v;
     }();
-    return caps;
+    return cpus;
 }
 inline uint64_t lmo_seg_max_kib() { // the largest cap: the segments' buffers
     if (LMO_SEG_MAX_KIB_SET) return LMO_SEG_MAX_KIB_SET;
-    const std::vector<uint64_t>& caps = lmo_seg_caps_kib();
-    return caps.empty() ? 32 : *std::max_element(caps.begin(), caps.end());
+    uint64_t k = 32;
+    for (const LmoCpu& c : lmo_cpus()) k = std::max(k, c.seg_kib);
+    return k;
 }
 // The logical CPU the calling thread runs on (as the cache topology numbers
 // them), or -1.
@@ -1111,14 +1117,14 @@ inline int current_cpu() {
     return -1;
 #endif
 }
-// The cap of the CPU the calling thread runs on, in KiB: the smallest one
-// when that CPU is unknown.
-inline uint64_t lmo_seg_cap_here_kib() {
-    const std::vector<uint64_t>& caps = lmo_seg_caps_kib();
-    if (caps.empty()) return 32;
+// The CPU the calling thread runs on; when unknown, 32 KiB on a shared L2.
+inline LmoCpu lmo_cpu_here() {
+    const std::vector<LmoCpu>& cpus = lmo_cpus();
     const int cpu = current_cpu();
-    if (cpu >= 0 && static_cast<size_t>(cpu) < caps.size()) return caps[static_cast<size_t>(cpu)];
-    return *std::min_element(caps.begin(), caps.end());
+    if (cpu >= 0 && static_cast<size_t>(cpu) < cpus.size()) return cpus[static_cast<size_t>(cpu)];
+    LmoCpu c;
+    if (LMO_SEG_MAX_KIB_SET) c.seg_kib = LMO_SEG_MAX_KIB_SET;
+    return c;
 }
 // Direct crossing by whole turns of the wheel: the eight multiples of a turn
 // at their offsets, held in registers (1), or each from the table (0).
@@ -1190,7 +1196,9 @@ inline uint64_t popcount_step(const uint64_t* w, uint64_t a, uint64_t b) {
 // and the crossing: D -7..-8% on Haswell, -4% on the i5-1235U (P-core -7%,
 // E-core -5%); its walk only with vpopcntq, as AVX2's loses where shuffles
 // have one port (Haswell D +2%) or 128-bit halves (Gracemont +3%), and wins
-// on Golden Cove (-8%).
+// on Golden Cove (-8%). On the hybrids (AVX-VNNI) the segments are built both
+// ways and each chunk walks by vectors on a core with an L2 of its own
+// (LMO_VWALK_SET 2), not on an E-core cluster's.
 #if !defined(LMO_VPOPCNT_ON) && defined(__AVX2__) && !defined(NO_AVX2_D)
 #define LMO_V256_ON 1
 #endif
@@ -1202,6 +1210,8 @@ inline uint64_t popcount_step(const uint64_t* w, uint64_t a, uint64_t b) {
 #ifndef LMO_VWALK_SET
 #if defined(LMO_VPOPCNT_ON)
 #define LMO_VWALK_SET 1
+#elif defined(LMO_V256_ON) && defined(__AVXVNNI__)
+#define LMO_VWALK_SET 2
 #else
 #define LMO_VWALK_SET 0
 #endif
@@ -2231,11 +2241,10 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                 for (uint64_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < nchunks;) {
                     const uint64_t s_begin = bounds[k], s_end = bounds[k + 1];
                     // At most this CPU's cap: a smaller power of 2 still divides the chunk.
+                    // The walk by vectors (LMO_VWALK_SET 2) too: not where the L2 is shared.
+                    const LmoCpu here = lmo_cpu_here();
                     uint64_t g = chunk_g[k];
-                    if (g > 1) {
-                        const uint64_t cap = lmo_seg_cap_here_kib() * 8192;
-                        while (g > 1 && g * S0 > cap) g /= 2;
-                    }
+                    while (g > 1 && g * S0 > here.seg_kib * 8192) g /= 2;
                     chunk_segs[k] = (s_end - s_begin) / g;
                     const uint64_t S = g * S0, W = S / 64, SB = S / 8; // bits, words, bytes (turns of 30) per segment
                     uint64_t* const A = &acc[k * nl];
@@ -2258,6 +2267,8 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                         turn_byte[l] = (sidx / WHEEL_SIZE) * q;
                         turn_pos[l] = static_cast<uint8_t>(sidx % WHEEL_SIZE);
                     }
+                    // The segments, with the walk by vectors (WALK) or without.
+                    auto segments = [&]<bool WALK>() __attribute__((always_inline)) {
                     for (uint64_t sg = s_begin; sg < s_end; sg += g) {
                         const uint64_t k0 = sg * S0, b0 = k0 / 8, lo = b0 * WHEEL_MOD, hi = lo + SB * WHEEL_MOD;
                         while (last > 0 && reach[last] < lo) --last;
@@ -2281,13 +2292,15 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                             // never the rest of the current one.
                             uint64_t cw = 0;         // the walk's word
                             uint64_t bi = 0, cb = 0; // cw's block, and the set bits in the blocks before it
+                            [[maybe_unused]] uint64_t cacc = 0; // without the walk: set bits in words [0, cw)
 #if LMO_VWALK_SET
-                            // Then forward from cw: V holds the set bits in words [bi's start,
-                            // cw) by lanes, 8 words a load, the last one masked.
-                            LmoVec V = lv_zero();
+                            // With the walk, forward from cw: V holds the set bits in words [bi's
+                            // start, cw) by lanes, 8 words a load, the last one masked.
+                            [[maybe_unused]] LmoVec V = lv_zero();
 #if LMO_VPRE_SET
-                            if (next_v[l] < hi || (h.hu && h.hg < hi && h.hu >= lo))
-                                prefix_u32(ctr.data(), cpre.data(), W / LMO_BLOCK_WORDS);
+                            if constexpr (WALK)
+                                if (next_v[l] < hi || (h.hu && h.hg < hi && h.hu >= lo))
+                                    prefix_u32(ctr.data(), cpre.data(), W / LMO_BLOCK_WORDS);
 #endif
                             // The counts below are within the chunk; phi_bit adds A[l], the
                             // segments before it.
@@ -2309,16 +2322,17 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                 cw = tw;
                                 return cb + static_cast<uint64_t>(__builtin_popcountll(words[tw] & ((uint64_t{1} << (e_bit & 63)) - 1)));
                             };
-                            auto phi_rel = [&](uint64_t e_bit) __attribute__((always_inline)) {
-                                const uint64_t s = vstep(e_bit);
-                                return s + lv_sum(V);
-                            };
-#else
-                            // Then the shorter side of the block: from cw up (the same word,
-                            // 43% of the leaves at 1e17-1e18, is a step of 0), or the block's
-                            // counter minus the words from tw to its end.
-                            uint64_t cacc = 0; // set bits in words [0, cw)
+#endif
+                            // Without the walk, the shorter side of the block: from cw up (the
+                            // same word, 43% of the leaves at 1e17-1e18, is a step of 0), or the
+                            // block's counter minus the words from tw to its end.
                             auto phi_rel = [&](uint64_t e_bit) __attribute__((always_inline)) { // within the chunk
+#if LMO_VWALK_SET
+                                if constexpr (WALK) {
+                                    const uint64_t s = vstep(e_bit);
+                                    return s + lv_sum(V);
+                                }
+#endif
                                 const uint64_t tw = e_bit >> 6, tb = tw / LMO_BLOCK_WORDS;
                                 if (tb > bi) {
                                     for (; bi < tb; ++bi) cb += ctr[bi];
@@ -2333,7 +2347,6 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                 cw = tw;
                                 return cacc + static_cast<uint64_t>(__builtin_popcountll(words[tw] & ((uint64_t{1} << (e_bit & 63)) - 1)));
                             };
-#endif
                             auto phi_bit = [&](uint64_t e_bit) __attribute__((always_inline)) { return A[l] + phi_rel(e_bit); };
                             auto phi_at = [&](uint64_t v) __attribute__((always_inline)) { return phi_bit(wheel_k(v) - k0); };
                             if (h.hu && h.hg < hi && h.hu >= lo) {
@@ -2404,7 +2417,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                     G[l] -= ws;
                                     chunk_ev[k] += ne;
                                 } else if (nlo < nhi) {
-                                    if (!LMO_VPRE_SET) // v = hi - 1 reads cpre[W / LMO_BLOCK_WORDS]
+                                    if (!(WALK && LMO_VPRE_SET)) // v = hi - 1 reads cpre[W / LMO_BLOCK_WORDS]
                                         for (uint64_t i = 0, c2 = 0; i <= W / LMO_BLOCK_WORDS; ++i) {
                                             cpre[i] = static_cast<uint32_t>(c2);
                                             if (i < W / LMO_BLOCK_WORDS) c2 += ctr[i];
@@ -2481,26 +2494,27 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                         // nb + 2 gn (gn = minus the negative leaves), exact for any N / y.
                                         uint64_t bs = 0, gn = 0;
     #if LMO_VWALK_SET
-                                        // Each leaf's V by its sign: all of them in Va, the negative ones
-                                        // also in Vn (twice off), reduced once per batch.
-                                        LmoVec Va = lv_zero(), Vn = lv_zero();
-                                        for (unsigned i = 0; i < nb; ++i) {
-                                            const uint64_t ph = vstep(bv[i]);
-                                            const uint64_t neg = be[i] > 0 ? ~uint64_t{0} : 0; // -mu(n) = -1
-                                            bs += (ph ^ neg) - neg;
-                                            gn += neg;
-                                            Va = lv_add(Va, V);
-                                            Vn = lv_add_if(Vn, V, neg);
-                                        }
-                                        bs += lv_sum(Va) - 2 * lv_sum(Vn);
-    #else
+                                        if constexpr (WALK) {
+                                            // Each leaf's V by its sign: all of them in Va, the negative ones
+                                            // also in Vn (twice off), reduced once per batch.
+                                            LmoVec Va = lv_zero(), Vn = lv_zero();
+                                            for (unsigned i = 0; i < nb; ++i) {
+                                                const uint64_t ph = vstep(bv[i]);
+                                                const uint64_t neg = be[i] > 0 ? ~uint64_t{0} : 0; // -mu(n) = -1
+                                                bs += (ph ^ neg) - neg;
+                                                gn += neg;
+                                                Va = lv_add(Va, V);
+                                                Vn = lv_add_if(Vn, V, neg);
+                                            }
+                                            bs += lv_sum(Va) - 2 * lv_sum(Vn);
+                                        } else
+    #endif
                                         for (unsigned i = 0; i < nb; ++i) {
                                             const uint64_t ph = phi_rel(bv[i]);
                                             const uint64_t neg = be[i] > 0 ? ~uint64_t{0} : 0; // -mu(n) = -1
                                             bs += (ph ^ neg) - neg;
                                             gn += neg;
                                         }
-    #endif
                                         sum += term<T>(bs) + T(A[l]) * term<T>(nb + 2 * gn);
                                         gs += nb + 2 * gn;
                                         hard += nb;
@@ -2783,6 +2797,13 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                             }
                         }
                     }
+                    };
+#if LMO_VWALK_SET == 2
+                    if (!here.shared_l2) segments.template operator()<true>();
+                    else segments.template operator()<false>();
+#else
+                    segments.template operator()<LMO_VWALK_SET != 0>();
+#endif
                     chunk_sum[k] = sum;
                     chunk_hard[k] = hard;
                 }

@@ -3487,7 +3487,7 @@ at 704970-1e20 with --int128, --alpha 3 / 900, -t 1 and --lmo, plus the cap lowe
 read: 83 of 83. Left: the wheel of 2310 (480 entries per 2310 numbers, -22% more) needs every
 reader to want lpf(n) > 11, which Gourdon at small N (p_k = 5, 7) does not.
 
-### D's segments capped per CPU: the P-cores of a hybrid up to 256 KiB, its E-cores 32 (kept, 2026-12-14)
+### D per CPU on the hybrids: the P-cores' segments up to 256 KiB and the walk by vectors, the E-cores' 32 KiB without it (kept, 2026-12-14)
 
 The hybrids kept D's segments at 32 KiB on every core, since four E-cores sieving segments out
 of L1 saturate their shared L2 ([entry](#ds-segments-grow-along-the-sieve-up-to-a-quarter-of-the-l2-32-kib-where-cores-share-an-l2-kept-2026-12-12)).
@@ -3513,6 +3513,28 @@ grow up to the cap of the CPU that takes it (`sched_getcpu`, `GetCurrentProcesso
 once per chunk; a smaller power of 2 still divides the chunk); the buffers take the largest cap.
 Machines without E-core clusters change only where a quarter of the L2 passes 128 KiB (the
 server's P-cores: 320 KiB). Total at 1e20 on the 1235U 88.11 -> 86.42 s. Checked: `make test`.
+
+The server at 1e22, one run each (D / total): 32 KiB everywhere 387.3 / 708.1 s; 256 everywhere
+with the walk 359.3 / 683.9 (-7.2% D; 351.1 in the run above); per CPU 367.4 / 701.1 (-5.1%); per
+CPU with the walk 353.8 / 675.2 (-8.7%). π exact in all four. Per CPU beats 256 everywhere there
+too; the walk is -3.7% on top of it on the server and +2.0% on the 1235U (1e20), as on their
+cores alone (a Golden Cove P-core -8.3%, a Gracemont E-core +3.2%).
+
+So the walk is chosen per CPU as well: with AVX2 and AVX-VNNI (the hybrids) `LMO_VWALK_SET`
+defaults to 2, D's segment loop is a template on the walk built both ways, and a chunk walks by
+vectors when its CPU has an L2 of its own (the same lookup as its cap). AVX-512 keeps the walk
+everywhere, the other AVX2 chips (Haswell to Comet Lake) and the scalar builds keep it off. The
+1235U, D, mean of 2 rounds in reverse order:
+
+| D | 1e18 | 1e20 |
+|---|---:|---:|
+| per-CPU segments, no walk | 3.273 s | 47.24 s |
+| per-CPU segments, the walk per CPU | 3.238 s (-1.1%) | 47.15 s (-0.2%) |
+| per-CPU segments, the walk everywhere | 3.330 s (+1.7%) | 48.08 s (+1.8%) |
+
+Checked: `make test`; on the dev PC the AVX-512, AVX2 and AVX2-with-walk builds at 704970-1e20
+(63 of 63); on the 1235U, where both forms run, 704970-1e19 with -t 1 / 3, --alpha 3, --int128,
+--lmo and --seg 64 (48 of 48).
 
 ## Open threads
 
@@ -3578,9 +3600,9 @@ Where the time still goes, and what nothing measured so far has fixed:
   1.30x at 1e15, 1.01x at 1e16, 0.94 / 0.96 / 0.89 / 0.93x at 1e17-1e20. Unmeasured where the
   milliseconds go.
 - **count's D on AVX2**: the walk by vectors wins on Golden Cove P-cores (-8%) and loses on the
-  E-cores and Haswell, so it is off there
-  ([entry](#d-by-avx2-vectors-the-gathering-and-the-crossing-kept-the-walk-not-2026-12-12));
-  the user's i5-13500 and Core Ultra 7 255HX (hybrids) are unmeasured with it.
+  E-cores and Haswell; on the hybrids it now runs on the P-cores only, per chunk
+  ([entry](#d-per-cpu-on-the-hybrids-the-p-cores-segments-up-to-256-kib-and-the-walk-by-vectors-the-e-cores-32-kib-without-it-kept-2026-12-14));
+  the 255HX (Lion Cove, Skymont) is unmeasured with it.
 - **One AMD, no ARM**: Zen 4c only
   ([entry](#first-amd-zen-4c-the-lead-is-the-smt-siblings-measured-2026-12-06)); no ARM machine
   has been measured.
