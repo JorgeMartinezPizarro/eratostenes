@@ -1377,6 +1377,11 @@ inline constexpr Pack8Table PACK8 = make_pack8();
 #ifndef LMO_HYPERBOLA
 #define LMO_HYPERBOLA 1
 #endif
+// The hyperbola's levels with X = N / q from 2^LMO_HYP_WIDE_BITS_SET on take
+// its quotients by div_fp (lower only to test that at small N).
+#ifndef LMO_HYP_WIDE_BITS_SET
+#define LMO_HYP_WIDE_BITS_SET 64
+#endif
 
 // A level opens a new candidate tier once its prime is this many times the
 // last tier's threshold (4 beat 2 by 1-3% at 1e17-1e18).
@@ -1730,6 +1735,22 @@ uint64_t sum_pi_desc2(const Counter& C, const Recips& R, uint64_t X, uint64_t Y,
     for (uint64_t j = lo; j < hi; ++j) s += 2 * a(recip_quot<BIG>(m, sh, p, X, j)) + b(recip_quot<BIG>(m, sh, p, Y, j));
     return s;
 }
+// The same with Y = X / q for X past 2^64: X / p_j by div_fp (X as a double
+// and its low 64 bits, the quotients below y < 2^52), and Y / p_j = (X / p_j)
+// / q by q's reciprocal, as Recips's.
+[[gnu::noinline]] uint64_t sum_pi_desc2_fp(const Counter& C, double xd, uint64_t xl, uint64_t q, uint64_t lo, uint64_t hi) {
+    const uint64_t* const p = C.p.data();
+    const uint64_t sq = std::max<uint64_t>(64, 60 + (64 - static_cast<uint64_t>(__builtin_clzll(q - 1))));
+    const u128 one = u128{1} << sq;
+    const uint64_t mq = static_cast<uint64_t>(one / q + (one % q != 0)), shq = sq - 64;
+    PiDown a{C}, b{C};
+    uint64_t s = 0;
+    for (uint64_t j = lo; j < hi; ++j) {
+        const uint64_t t = div_fp(xd, xl, p[j]);
+        s += 2 * a(t) + b(static_cast<uint64_t>((u128{t} * mq) >> 64) >> shq);
+    }
+    return s;
+}
 
 // A + C's reads in one segment [low, high) of v, low > 0 a multiple of 240,
 // from a table per pair of numbers: u[i] = the primes in [low, low + 2i],
@@ -1814,6 +1835,7 @@ struct HardLevel {
     // see where phi_lmo sets them), G = X / U, H = isqrt(X), U the leaves'
     // old n_max.
     uint64_t hg = 0, hh = 0, hu = 0;
+    bool hw = false; // X past 2^64: the hyperbola's quotients by div_fp
     uint64_t pi_p = 0; // pi(p)
 };
 
@@ -1975,13 +1997,18 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
         // reads cancel. Left for the sieve: Phi at G, H and U, and the
         // composite n = r s (q <= r <= s, the events) with weight a + c,
         // 1 if r = q or r = s, else 2. The leaves n <= G stay as they are.
-        if (d_from && LMO_HYPERBOLA && h.n_max >= h.n_min && fits64(h.np)) {
-            const uint64_t X = static_cast<uint64_t>(h.np), q = h.p, U = h.n_max, H = isqrt(X), G = X / U;
-            if (G >= q && H < U && q * q <= H && U < q * q * q) {
-                h.hg = G;
+        // X may pass 2^64 (from ~4e22): every quotient the hyperbola takes, X
+        // / n with n > G, is below U <= y, so past 2^64 they come by div_fp.
+        if (d_from && LMO_HYPERBOLA && h.n_max >= h.n_min) {
+            const uint64_t q = h.p, U = h.n_max, H = isqrt(h.np);
+            const T G = h.np / U; // G <= H once H < U
+            if (G >= q && H < U && u128{q} * q <= H && u128{U} < u128{q} * q * q) {
+                h.hg = static_cast<uint64_t>(G);
                 h.hh = H;
                 h.hu = U;
-                h.n_max = G;
+                h.n_max = h.hg;
+                h.hw = !fits64(h.np) ||
+                       (LMO_HYP_WIDE_BITS_SET < 64 && static_cast<uint64_t>(h.np) >> (LMO_HYP_WIDE_BITS_SET % 64) != 0);
             }
         }
         for (uint64_t k = wheel_k(h.n_min - 1), ke = h.n_max >= h.n_min ? wheel_k(h.n_max) : 0; k < ke; ++k) {
@@ -2024,7 +2051,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
             for (uint64_t l = 0; l < nl; ++l)
                 if (L[l].hu) {
                     hl.push_back(l);
-                    h_top = std::max(h_top, L[l].hh);
+                    if (!L[l].hw) h_top = std::max(h_top, L[l].hh); // the reciprocals' levels
                 }
             r.hyp_levels = hl.size();
             if (!hl.empty()) {
@@ -2036,20 +2063,27 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                 auto ework = [&](unsigned w) {
                     for (size_t i; (i = nx.fetch_add(1, std::memory_order_relaxed)) < hl.size();) {
                         const HardLevel& h = L[hl[i]];
-                        const uint64_t X = static_cast<uint64_t>(h.np), jg = C.upto(h.hg), jh = C.upto(h.hh);
+                        const uint64_t jg = C.upto(h.hg), jh = C.upto(h.hh);
                         if (jh <= jg) continue;
-                        // 2 pi(X / n) + pi(X / (n q)) by the reciprocals; pi(isqrt(X / n))
-                        // by the r with r^2 <= X / n, i.e. n <= X / r^2.
+                        // 2 pi(X / n) + pi(X / (n q)) by the reciprocals (by div_fp past
+                        // 2^64); pi(isqrt(X / n)) by the r with r^2 <= X / n, i.e. n <= X / r^2.
 #ifndef LMO_HYP_DESC_SET
 #define LMO_HYP_DESC_SET 1
 #endif
-                        uint64_t t = !LMO_HYP_DESC_SET ? 2 * sum_pi_quot(C, R, X, jg, jh) + sum_pi_quot(C, R, X / h.p, jg, jh)
-                                     : X < (uint64_t{1} << RECIP_BITS) ? sum_pi_desc2<false>(C, R, X, X / h.p, jg, jh)
-                                                                       : sum_pi_desc2<true>(C, R, X, X / h.p, jg, jh);
+                        uint64_t t;
+                        if (h.hw) {
+                            t = sum_pi_desc2_fp(C, static_cast<double>(h.np), static_cast<uint64_t>(h.np), h.p, jg, jh);
+                        } else {
+                            const uint64_t X = static_cast<uint64_t>(h.np);
+                            t = !LMO_HYP_DESC_SET ? 2 * sum_pi_quot(C, R, X, jg, jh) + sum_pi_quot(C, R, X / h.p, jg, jh)
+                                : X < (uint64_t{1} << RECIP_BITS) ? sum_pi_desc2<false>(C, R, X, X / h.p, jg, jh)
+                                                                  : sum_pi_desc2<true>(C, R, X, X / h.p, jg, jh);
+                        }
                         for (uint64_t j = 0;; ++j) {
-                            const uint64_t lim = X / C.p[j] / C.p[j]; // X / r^2
+                            const uint64_t r = C.p[j];
+                            const T lim = fits64(h.np) ? T(static_cast<uint64_t>(h.np) / r / r) : h.np / r / r; // X / r^2
                             if (lim <= h.hg) break;
-                            t += C.upto(std::min(lim, h.hh)) - jg;
+                            t += C.upto(static_cast<uint64_t>(std::min<T>(lim, h.hh))) - jg;
                         }
                         es[w] += term<T>(t - (4 * h.pi_p - 2) * (jh - jg));
                         en[w] += jh - jg;
@@ -2368,8 +2402,22 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                 // pi(t) reads the count index's word of the same wheel index
                                 // (k0 + e_bit), t comes from a double division and t / q from
                                 // q's reciprocal (as Recips's).
-                                const uint64_t X = static_cast<uint64_t>(h.np), q = h.p;
-                                const uint64_t nlo = std::max(h.hg, X / hi), nhi = lo ? std::min(h.hh, X / lo) : h.hh;
+                                const uint64_t q = h.p;
+                                const uint64_t nlo = std::max(h.hg, div_cap(h.np, hi, UINT64_MAX)), nhi = lo ? div_cap(h.np, lo, h.hh) : h.hh;
+                                // X / (r s) by div_fp: of X / r by s, or past 2^64 of X by r s
+                                // (below 2^52). xr_of sets the dividend for r and returns the
+                                // factor of s's divisor.
+                                const double xd = static_cast<double>(h.np);
+                                auto xr_of = [&](uint64_t rr, double& xrd, uint64_t& xrl) __attribute__((always_inline)) {
+                                    if (h.hw) {
+                                        xrd = xd;
+                                        xrl = static_cast<uint64_t>(h.np);
+                                        return rr;
+                                    }
+                                    xrl = static_cast<uint64_t>(h.np) / rr;
+                                    xrd = static_cast<double>(xrl);
+                                    return uint64_t{1};
+                                };
 #ifndef LMO_HYP_EV_SET
 #define LMO_HYP_EV_SET 1
 #endif
@@ -2397,11 +2445,12 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                         const uint64_t rr = C.p[i];
                                         if (rr > r_top) break;
                                         const uint64_t j_lo = std::max(i, C.upto(nlo / rr)), j_hi = C.upto(nhi / rr);
-                                        const uint64_t Xr = X / rr;
-                                        const double xrd = static_cast<double>(Xr);
+                                        double xrd;
+                                        uint64_t Xr;
+                                        const uint64_t rm = xr_of(rr, xrd, Xr);
                                         for (uint64_t j = j_lo; j < j_hi; ++j) {
                                             const uint64_t w = (rr == q || j == i) ? 1 : 2;
-                                            const uint64_t t = div_fp(xrd, Xr, C.p[j]); // X / (r s)
+                                            const uint64_t t = div_fp(xrd, Xr, rm * C.p[j]); // X / (r s)
                                             const uint64_t e_bit = wheel_k(t) - k0, tw = e_bit >> 6;
                                             const uint64_t mk = (uint64_t{1} << (e_bit & 63)) - 1;
                                             const uint64_t ph = A[l] + pw[tw] + static_cast<uint64_t>(__builtin_popcountll(words[tw] & mk));
@@ -2428,10 +2477,12 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                         const uint64_t rr = C.p[i];
                                         if (rr > r_top) break;
                                         const uint64_t j_lo = std::max(i, C.upto(nlo / rr)), j_hi = C.upto(nhi / rr);
-                                        const uint64_t Xr = X / rr;
+                                        double xrd;
+                                        uint64_t Xr;
+                                        const uint64_t rm = xr_of(rr, xrd, Xr);
                                         for (uint64_t j = j_lo; j < j_hi; ++j) {
                                             const uint64_t w = (rr == q || j == i) ? 1 : 2;
-                                            const uint64_t t = Xr / C.p[j]; // X / (r s)
+                                            const uint64_t t = div_fp(xrd, Xr, rm * C.p[j]); // X / (r s)
                                             const uint64_t e_bit = wheel_k(t) - k0, tw = e_bit >> 6, bl = tw / LMO_BLOCK_WORDS;
                                             uint64_t ph = A[l] + cpre[bl] + popcount_words(words.data(), bl * LMO_BLOCK_WORDS, tw);
                                             if (e_bit & 63)

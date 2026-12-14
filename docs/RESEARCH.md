@@ -3459,7 +3459,7 @@ up to y 0.17 TB: ~7-8 TB, against ~48 TB with the whole index. The time, by the 
 decade from 1e22 to 1e23 on the server (2999 s at 1e23): ~8e7 s, ~2.6 years. Past ~1.2e24 every
 D level has N / q >= 2^64, so the hyperbola (-20% of D at 1e22) is off there; its reads (t <= y)
 would take `div_fp` the same way. (The 24-bit mu/lpf table, below, takes the table to 3.2 TB and
-the peak to ~6 TB.)
+the peak to ~6 TB; the hyperbola past 2^64 came on 2026-12-14, below.)
 
 ### count's mu/lpf table: pi(lpf) in 24 bits (kept, 2026-12-13)
 
@@ -3536,6 +3536,48 @@ Checked: `make test`; on the dev PC the AVX-512, AVX2 and AVX2-with-walk builds 
 (63 of 63); on the 1235U, where both forms run, 704970-1e19 with -t 1 / 3, --alpha 3, --int128,
 --lmo and --seg 64 (48 of 48).
 
+### D's hyperbola past N / q = 2^64: its quotients by div_fp (kept, 2026-12-14)
+
+The server at 1e24 (17e2d6e, one run) was 1.38x primecount, 14890.3 / 10818.9 s, against
+1.13-1.15x at 1e23. The hyperbola was off at the levels with X = N / q past 2^64, q below
+N / 2^64: 5,421 at 1e23, 54,210 at 1e24. Its levels are the q in (~y^(1/3), N^(1/5)], so at 1e23
+it lost ~417 of ~3,880 (the 3,467 the server printed), the heaviest, and at 1e24 ~5,100 of
+~5,900. A + C's wide path (`div_fp` per quotient past N / p = 2^64) was not it. The dev PC (WSL)
+at 1e21, mean of 2 rounds in reverse order, each wall forced from 2^56 (the hyperbola then on
+208 of 1,674 levels, as at 1e24):
+
+| 1e21 | A+C | D | total |
+|---|---:|---:|---:|
+| as it was | 86.6 s | 107.7 s | 219.3 s |
+| A+C's wide path from 2^56 | 85.2 s | 105.4 s | 215.2 s |
+| no hyperbola from 2^56 | 86.6 s | 145.6 s (+35%) | 256.7 s (+17%) |
+
+Only X itself passes 2^64: every quotient the hyperbola reads, X / n for n in (G, U] and the
+events' X / (r s), is below U <= y. So the level takes H = isqrt(X) and G = X / U in N's type;
+the sums 2 pi(X / p_j) + pi(X / (q p_j)) take X / p_j by `div_fp` and X / (q p_j) =
+(X / p_j) / q by q's reciprocal; the events divide X by r s (below H < 2^52) by `div_fp`; and
+X / r^2 is in N's type. The reciprocals stay sized by the levels below 2^64: taking them to every
+level would add ~6 GB at 1e24. `LMO_HYP_WIDE_BITS_SET` takes the wide path from fewer bits, to
+test it at small N.
+
+On the dev PC, the wide path forced on every level (from 2^53 at 1e20, 2^56 at 1e21) against
+the narrow one:
+
+| D, one run each | 1e20 | 1e21 |
+|---|---:|---:|
+| narrow | 27.44 s | 105.60 s |
+| wide | 28.53 s (+4.0%) | 109.65 s (+3.8%) |
+
+By perf (cycles:u, 1e20) the sums are what costs: 6.1% of the cycles wide against 3.9% narrow,
+the rest unchanged. Two quotients by `div_fp` were 8.1%, the same with 1 / p_j shared by both;
+the events' divide by r s, instead of X / r once per r, changed nothing. (A second round at 1e21
+ran 6-8% slower on all three builds, from the desktop, and is left out.) The narrow path is unchanged
+(D at 1e21 105.3 against 105.7 s). Expected at 1e24: D back by about a fifth.
+
+Checked: `make test`; on the dev PC, native, the wide path from 2^40 in the AVX-512 and AVX2 builds
+and with the events by E(t) (`LMO_HYP_EV_SET=0`), 704970-1e20 with --int128, --alpha 3 / 900 and
+-t 1 (133 of 133).
+
 ## Open threads
 
 Where the time still goes, and what nothing measured so far has fixed:
@@ -3587,18 +3629,17 @@ Where the time still goes, and what nothing measured so far has fixed:
   against primecount's 1.25e10 (269.8). B and D sieve up to N / y, 1.7x farther for us: per
   unit of that range both are ahead. At primecount's y (`--alpha 270`, one run): A+C 1244.1 s
   (1.01x), B 188.4 s (0.83x), D 1575.9 s (1.28x; 986e9 hard leaves against 754e9, its range 1.7x
-  shorter), total 3040.2 s (1.13x): D is all of the gap, leaf-bound. The server's D has no leaf
-  vectors and no vector walk (the AVX-VNNI gates, set on the 1235U, 2 P-cores to 8 E-cores; the
-  i5-13500 has 6 to 8); primecount's D there filters by AVX2. Next: the gates on the server
-  (`-mno-avxvnni -DLMO_POPC_GROUP_SET=4`, and `-DLMO_VWALK_SET=1`). On the
-  hybrids D keeps 32 KiB segments everywhere; choosing per chunk by the CPU it runs on would give
-  their P-cores the -3.6%
-  ([entry](#ds-segments-grow-along-the-sieve-up-to-a-quarter-of-the-l2-32-kib-where-cores-share-an-l2-kept-2026-12-12)).
+  shorter), total 3040.2 s (1.13x): D is all of the gap, leaf-bound. On the server the leaf
+  vectors lose (+3.3% of D at 1e21); the P-cores' segments and walk, per CPU, take ~9% off D at
+  1e22 ([entry](#d-per-cpu-on-the-hybrids-the-p-cores-segments-up-to-256-kib-and-the-walk-by-vectors-the-e-cores-32-kib-without-it-kept-2026-12-14)).
+  At 1e24 the server (17e2d6e, one run) was 1.38x: 14890.3 / 10818.9 s, from the hyperbola lost
+  past N / q = 2^64 ([entry](#ds-hyperbola-past-n--q--264-its-quotients-by-div_fp-kept-2026-12-14)).
 - **count at 1e15-1e16 on the 20-thread hybrids**: the i5-13500 (Linux) and the 255HX (Windows),
   b517c00, are 1.28x primecount at 1e15 (12-18 ms behind) and 1.05-1.13x at 1e16, level from 1e17
   to 1e20 (0.93-1.01x); the dev PC wins there. The 255HX at 5479111 (one run, other jobs on it):
-  1.30x at 1e15, 1.01x at 1e16, 0.94 / 0.96 / 0.89 / 0.93x at 1e17-1e20. Unmeasured where the
-  milliseconds go.
+  1.30x at 1e15, 1.01x at 1e16, 0.94 / 0.96 / 0.89 / 0.93x at 1e17-1e20. The i5-13500 at a6a90f2
+  (D per CPU, one run): 1.36 / 1.09x at 1e15-1e16, 0.91 / 0.91 / 0.86 / 0.92x at 1e17-1e20.
+  Unmeasured where the milliseconds go.
 - **count's D on AVX2**: the walk by vectors wins on Golden Cove P-cores (-8%) and loses on the
   E-cores and Haswell; on the hybrids it now runs on the P-cores only, per chunk
   ([entry](#d-per-cpu-on-the-hybrids-the-p-cores-segments-up-to-256-kib-and-the-walk-by-vectors-the-e-cores-32-kib-without-it-kept-2026-12-14));
