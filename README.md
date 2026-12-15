@@ -49,6 +49,8 @@ make portable         # no -march=native, for a binary you'll copy to another ma
 make debug            # ASan/UBSan, for debugging (Windows: no sanitizers, -O0 -g only)
 make test             # checks counts and --print against primecount and an
                       # independent sieve, across N and parameter combinations
+make test-count       # count term by term across 8 builds of it, its large-N
+                      # paths forced at small N, against primecount
 make benchmark        # Count-only times against primesieve, N = 1e10..1e13
 make benchmark-tails  # Count-only, the last 1e11 numbers below 1e13..1e18
 make benchmark-count  # count (pi(N) by Gourdon) against primecount, N = 1e10..1e18

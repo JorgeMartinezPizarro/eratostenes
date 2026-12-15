@@ -3574,9 +3574,69 @@ the events' divide by r s, instead of X / r once per r, changed nothing. (A seco
 ran 6-8% slower on all three builds, from the desktop, and is left out.) The narrow path is unchanged
 (D at 1e21 105.3 against 105.7 s). Expected at 1e24: D back by about a fifth.
 
+The server at 1e23, 20 threads, one run each, back to back: a6a90f2 (from `git archive`) against
+dc38e7b, the wide path's commit. pi correct on both.
+
+| 1e23 | a6a90f2 | dc38e7b |
+|---|---:|---:|
+| hyperbola levels | 3,467 | 3,888 |
+| its primes / events | 208.1e9 / 36.2e9 | 233.5e9 / 49.5e9 |
+| D's segments | 5,256,193 | 5,141,347 |
+| A+C | 1132.0 s | 1134.3 s |
+| D | 1471.8 s | 1439.6 s (-2.2%) |
+| total | 2945.2 s (1.09x) | 2911.5 s (1.08x) |
+
+The ratios are against primecount's 2695.3 s from the f0bae90 round, where count was 3100.3 s
+(1.15x, D 1617.1 s): a6a90f2's D per CPU took 9% off D there, and the 421 levels back another 2.2%.
+
 Checked: `make test`; on the dev PC, native, the wide path from 2^40 in the AVX-512 and AVX2 builds
 and with the events by E(t) (`LMO_HYP_EV_SET=0`), 704970-1e20 with --int128, --alpha 3 / 900 and
 -t 1 (133 of 133).
+
+### count term by term: 9 builds, every size threshold lowered (kept, 2026-12-14)
+
+The 1e24 error above (open threads) passed `make test`, which checks pi(N) only, up to 1e15, on
+the default build. `make test-count` (scripts/test_count.sh) builds count 9 ways and runs every
+case on all of them:
+
+- default; no walk by vectors; AVX2 only; AVX2 with the walk (as on the hybrids' P-cores); scalar;
+  no hyperbola; the other kernels (events by E(t), the pre-pass by quotients, leaves by divq);
+- "hybrid": D as on the i5-13500, whose runs each mix segment sizes their own way (a chunk takes
+  its CPU's: 256 KiB with the AVX2 walk on a P-core, 32 KiB without it on an E-core cluster): a
+  hook (`LMO_SEG_MIX_SET`) gives the odd chunks the E-core's, wherever they run, with AVX2 and
+  the leaves by scalar division as with AVX-VNNI;
+- "small": every size threshold lowered, so that the paths of ~1e20-1e24 run at 1e12-1e19: the
+  hyperbola and A + C by `div_fp` from 2^36, the big reciprocals from 2^24, the count index's
+  windows from 480, the mu/lpf cap at 16383, NBASE from y = 65535 and its narrow walk up to 2^16
+  numbers (two new hooks, `LMO_NBASE_FROM_SET` and `LMO_LEAF_SPAN_BITS_SET`), small A + C segments,
+  tiers by 2, 16-word blocks, masks below 32 and direct crossing from 64, segments to 256 KiB
+  (32 KiB in the odd chunks, as hybrid).
+
+Each case checks pi(N) against primecount; each of the five terms equal in every build and thread
+count, as a term is one number however computed, so the build that differs names the path; and
+B, Phi0 and Sigma against primecount's (`--B`, `--Phi0`, `--Sigma`) at the same y. primecount
+splits A + C and D otherwise (at 1e15 by 50,212,877,857 each way, the same sum), and its y is alpha
+cut to 3 decimals times the integer cube root, so the script passes it the alpha k / 1000 that
+gives count's y (none for count's default alpha off the powers of 10).
+
+On the dev PC (WSL, 12 threads) the default list, 10 cases from 1e12 to 1e19 (alpha 3 to 400,
+`--seg 1`, `--int128`, an odd N, `-t 1` on four), passes in 390 s with the 9 builds; `DEEP=1` adds
+alpha 900-1400 at 1e18-1e19 (3-13 min each) and 1e20-1e21. Its first run stopped the kernels build
+at 1e19: A + C by `Counter::upto` (`AC_PI_SEG_SET=0`) refuses the count index's windows, by design,
+and is out of that build. The AVX2 walk forced with the hyperbola's wide path from 2^40 also gives
+every build's A + C and D at 1e12-1e20 (52 runs, -t 1 among them).
+
+Two more hooks take D apart at large N: `COUNT_D_ONLY_SET` leaves A + C and B out (D alone, about
+44% of a 1e24 run), and `COUNT_D_LEVELS_SET` writes D's hard leaves level by level (the sieve's
+part, the hyperbola's closing term and its primes' E, Phi at G, H and U; their sum is D), so runs
+that differ in D name the levels. At 1e20 and 1e21 D is the same at every one of 9,586 and 16,138
+levels in 128 KiB segments, uniform 32 KiB, the hybrid mix, and the small thresholds with and
+without it.
+
+What no threshold fakes: a forced wide path runs with X's high word 0. With the hyperbola X >= 2^k
+needs N > 2^(7k/6) at any alpha (q above both y^(1/3) and N / y^2, below N / 2^k): X past 2^64
+from ~3e22, past 2^66 from ~1.5e23, past 2^68 from ~8e23. Those take a large machine:
+`CASES="1e23; 1e24" VARIANTS="default nowalk" TERMS=0 make test-count`.
 
 ## Open threads
 
@@ -3632,8 +3692,21 @@ Where the time still goes, and what nothing measured so far has fixed:
   shorter), total 3040.2 s (1.13x): D is all of the gap, leaf-bound. On the server the leaf
   vectors lose (+3.3% of D at 1e21); the P-cores' segments and walk, per CPU, take ~9% off D at
   1e22 ([entry](#d-per-cpu-on-the-hybrids-the-p-cores-segments-up-to-256-kib-and-the-walk-by-vectors-the-e-cores-32-kib-without-it-kept-2026-12-14)).
-  At 1e24 the server (17e2d6e, one run) was 1.38x: 14890.3 / 10818.9 s, from the hyperbola lost
-  past N / q = 2^64 ([entry](#ds-hyperbola-past-n--q--264-its-quotients-by-div_fp-kept-2026-12-14)).
+  The server at 1e23 (one run each): a6a90f2 1.09x (D 1471.8 s, total 2945.2 s), dc38e7b 1.08x
+  (D 1439.6 s, total 2911.5 s). At 1e24 (17e2d6e, one run) it was 1.38x: 14890.3 / 10818.9 s,
+  from the hyperbola lost past N / q = 2^64
+  ([entry](#ds-hyperbola-past-n--q--264-its-quotients-by-div_fp-kept-2026-12-14)). dc38e7b there
+  (13295.0 s) gave pi short by 163,191,375,904, and again without the walk by vectors (13277.7 s)
+  over by 1,652,321,476,380: open. The two runs' A + C and hyperbola (levels, primes, events) are
+  equal and their D's segments are not (19,383,472 and 18,496,469: a chunk takes the segments of
+  the core that runs it), so the error moves from run to run with the hybrid's mix, and each is
+  the size of one phi(v) at 1e24 (up to ~2e12): a leaf or event dropped or doubled. Not yet known:
+  whether D is the term (the first run's B was not kept). 17e2d6e was right at 1e24, and
+  a6a90f2 and dc38e7b at 1e23; new at 1e24 are a6a90f2's walk by AVX2 vectors on the P-cores and
+  the hyperbola's levels past 2^64 (X up to 2^68.2, G and H past 2^34). div_fp and q's reciprocal
+  are exact there (400 million divisors at 11 levels from q = 2897 to 54193, against 128-bit
+  division), and every build of `make test-count` agrees up to 1e20, the AVX2 walk with the wide
+  path forced too, and the hybrid's mix ([entry](#count-term-by-term-9-builds-every-size-threshold-lowered-kept-2026-12-14)).
 - **count at 1e15-1e16 on the 20-thread hybrids**: the i5-13500 (Linux) and the 255HX (Windows),
   b517c00, are 1.28x primecount at 1e15 (12-18 ms behind) and 1.05-1.13x at 1e16, level from 1e17
   to 1e20 (0.93-1.01x); the dev PC wins there. The 255HX at 5479111 (one run, other jobs on it):

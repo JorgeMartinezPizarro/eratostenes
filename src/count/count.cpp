@@ -120,6 +120,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -1071,6 +1072,21 @@ constexpr uint64_t LMO_DIRECT_Q = LMO_DIRECT_Q_SET;
 #ifndef LMO_SEG_MAX_KIB_SET
 #define LMO_SEG_MAX_KIB_SET 0
 #endif
+// Tests: 1 gives D's odd chunks an E-core cluster's segments (32 KiB, no walk
+// by vectors) wherever they run, so that every run mixes the two the same
+// way, as a hybrid's runs each do their own way.
+#ifndef LMO_SEG_MIX_SET
+#define LMO_SEG_MIX_SET 0
+#endif
+// Tests: 1 writes D's hard leaves level by level to the file $COUNT_D_LEVELS
+// (default d_levels.txt): its prime, hyperbola (h) and wide (w), the sieve's
+// part (leaves and events, the chunks before them included), the hyperbola's
+// closing term, its primes' E and its Phi(G), Phi(H), Phi(U); D and the
+// easy leaves' part in the header. Runs that differ in D differ in the levels
+// at fault.
+#ifndef COUNT_D_LEVELS_SET
+#define COUNT_D_LEVELS_SET 0
+#endif
 // "32" or "32 to 128": the segments' sizes in KiB, for the report.
 inline std::string seg_range(const LmoStats& L) {
     std::string s = std::to_string(L.seg_bytes / 1024);
@@ -1382,6 +1398,17 @@ inline constexpr Pack8Table PACK8 = make_pack8();
 #ifndef LMO_HYP_WIDE_BITS_SET
 #define LMO_HYP_WIDE_BITS_SET 64
 #endif
+// With a 128-bit N, D's narrow walk takes n past a base (NBASE) once y passes
+// LMO_NBASE_FROM_SET (2^31 - 1), and only while the words it walks span
+// fewer than 2^LMO_LEAF_SPAN_BITS_SET numbers (else n in 64 bits, one divq
+// per leaf). Lower them only to test those paths at small N.
+#ifndef LMO_NBASE_FROM_SET
+#define LMO_NBASE_FROM_SET INT32_MAX
+#endif
+#ifndef LMO_LEAF_SPAN_BITS_SET
+#define LMO_LEAF_SPAN_BITS_SET 32
+#endif
+static_assert(LMO_LEAF_SPAN_BITS_SET >= 8 && LMO_LEAF_SPAN_BITS_SET <= 32, "n in 32 bits past the base");
 
 // A level opens a new candidate tier once its prime is this many times the
 // last tier's threshold (4 beat 2 by 1-3% at 1e17-1e18).
@@ -2042,6 +2069,8 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
             if (x % 7 && x % 11 && x % 13) pattern[k >> 6] |= uint64_t{1} << (k & 63);
         }
 
+        [[maybe_unused]] const T phi_easy = phi; // COUNT_D_LEVELS_SET: D before the hard leaves
+        std::vector<T> dpre(COUNT_D_LEVELS_SET ? nl : 0); // per level: its primes' E
         // The hyperbola's levels: their primes' E(X / n), n in (G, H], from
         // the count index alone, before the sieve, and before the tiers below
         // are built (its reciprocals and the tiers are never held together).
@@ -2086,6 +2115,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                             t += C.upto(static_cast<uint64_t>(std::min<T>(lim, h.hh))) - jg;
                         }
                         es[w] += term<T>(t - (4 * h.pi_p - 2) * (jh - jg));
+                        if constexpr (COUNT_D_LEVELS_SET) dpre[hl[i]] = term<T>(t - (4 * h.pi_p - 2) * (jh - jg));
                         en[w] += jh - jg;
                     }
                 };
@@ -2242,8 +2272,10 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
         std::atomic<uint64_t> next{0};
         const unsigned workers = static_cast<unsigned>(std::min<uint64_t>(std::max(1u, threads), nchunks));
         std::vector<std::exception_ptr> errors(workers);
+        std::vector<T> dlev(COUNT_D_LEVELS_SET ? size_t{workers} * nl : 0); // per worker and level: its chunks' sums
         auto work = [&](unsigned w) {
             try {
+                [[maybe_unused]] T* const lv = COUNT_D_LEVELS_SET ? dlev.data() + size_t{w} * nl : nullptr;
                 // The walk reads word W at v = hi - 1, popcount_words up to 7 words past it.
                 std::vector<uint64_t> words(SMAX / 64 + 8, 0);
                 uint8_t* const B = reinterpret_cast<uint8_t*>(words.data());
@@ -2276,7 +2308,11 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                     const uint64_t s_begin = bounds[k], s_end = bounds[k + 1];
                     // At most this CPU's cap: a smaller power of 2 still divides the chunk.
                     // The walk by vectors (LMO_VWALK_SET 2) too: not where the L2 is shared.
-                    const LmoCpu here = lmo_cpu_here();
+                    LmoCpu here = lmo_cpu_here();
+                    if (LMO_SEG_MIX_SET && k % 2) {
+                        here.seg_kib = 32;
+                        here.shared_l2 = true;
+                    }
                     uint64_t g = chunk_g[k];
                     while (g > 1 && g * S0 > here.seg_kib * 8192) g /= 2;
                     chunk_segs[k] = (s_end - s_begin) / g;
@@ -2320,6 +2356,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                         }
                         for (uint64_t l = 0; l <= last; ++l) {
                             const HardLevel& h = L[l];
+                            [[maybe_unused]] const T sum_l = sum;
                             // phi(v, b) minus the chunks before, v >= lo given by its bit: the
                             // numbers <= v here are bits [0, e_bit), e_bit <= S; v never below
                             // the last v asked. A later block: the counters up to its start,
@@ -2698,7 +2735,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                     settle(l, lo);
                                 };
                                 if constexpr (WIDE<T>) {
-                                    if (narrow_ok && (!NBASE || ((top >> 6) - il + 1) * 240 <= UINT32_MAX))
+                                    if (narrow_ok && (!NBASE || ((top >> 6) - il + 1) * 240 < (uint64_t{1} << LMO_LEAF_SPAN_BITS_SET)))
                                         walk(std::true_type{}, std::bool_constant<NBASE>{});
                                     else
                                         walk(std::false_type{}, std::false_type{});
@@ -2707,6 +2744,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                 }
                             }
                             A[l] += cnt;
+                            if constexpr (COUNT_D_LEVELS_SET) lv[l] += sum - sum_l;
                             if (l < last) { // cross off p_(b+1) for the next level
                                 const uint64_t q = h.p;
                                 uint64_t removed = 0;
@@ -2866,6 +2904,10 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
         for (auto& e : errors)
             if (e) std::rethrow_exception(e);
         std::vector<uint64_t> before(nl, 0); // each level's numbers left in the chunks before k
+        std::vector<T> dsv(COUNT_D_LEVELS_SET ? nl : 0), dhy(COUNT_D_LEVELS_SET ? nl : 0); // per level: the sieve's part, the closing term
+        if constexpr (COUNT_D_LEVELS_SET)
+            for (unsigned w = 0; w < workers; ++w)
+                for (uint64_t l = 0; l < nl; ++l) dsv[l] += dlev[size_t{w} * nl + l];
         for (uint64_t k = 0; k < nchunks; ++k) {
             phi += chunk_sum[k];
             r.hard += chunk_hard[k];
@@ -2879,6 +2921,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                     if (z.ku == k) z.u += before[l];
                 }
                 phi += T(before[l]) * term<T>(sgn[k * nl + l]);
+                if constexpr (COUNT_D_LEVELS_SET) dsv[l] += T(before[l]) * term<T>(sgn[k * nl + l]);
                 before[l] += acc[k * nl + l];
             }
         }
@@ -2890,6 +2933,29 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
             if (z.kg == UINT64_MAX || z.kh == UINT64_MAX || z.ku == UINT64_MAX)
                 throw std::logic_error("count: a hyperbola query was missed");
             phi += term<T>(z.h - E(h, h.hh)) * z.h - T(z.g) * term<T>(z.u - E(h, h.hu));
+            if constexpr (COUNT_D_LEVELS_SET) dhy[l] = term<T>(z.h - E(h, h.hh)) * z.h - T(z.g) * term<T>(z.u - E(h, h.hu));
+        }
+        if constexpr (COUNT_D_LEVELS_SET) {
+            auto sdec = [](T v) { // signed, mod 2^64 or 2^128
+                const u128 u = WIDE<T> ? static_cast<u128>(v) : static_cast<u128>(static_cast<int64_t>(static_cast<uint64_t>(v)));
+                const bool neg = (u >> 127) != 0;
+                return (neg ? std::string("-") : std::string()) + to_dec(neg ? u128{0} - u : u);
+            };
+            const char* const env = std::getenv("COUNT_D_LEVELS");
+            const std::string path = env && *env ? env : "d_levels.txt";
+            std::FILE* const f = std::fopen(path.c_str(), "w");
+            if (!f) throw std::runtime_error("count: cannot write " + path);
+            std::fprintf(f, "# D = %s, before the hard leaves %s\n", sdec(phi).c_str(), sdec(phi_easy).c_str());
+            std::fprintf(f, "# level prime flags sieve_part closing_term primes_E Phi(G) Phi(H) Phi(U)\n");
+            for (uint64_t l = 0; l < nl; ++l) {
+                const HardLevel& h = L[l];
+                const HypQ& z = hq[l];
+                std::fprintf(f, "%llu %llu %s %s %s %s %llu %llu %llu\n", static_cast<unsigned long long>(l),
+                             static_cast<unsigned long long>(h.p), h.hu ? (h.hw ? "hw" : "h") : "-", sdec(dsv[l]).c_str(),
+                             sdec(dhy[l]).c_str(), sdec(dpre[l]).c_str(), static_cast<unsigned long long>(z.g), static_cast<unsigned long long>(z.h),
+                             static_cast<unsigned long long>(z.u));
+            }
+            std::fclose(f);
         }
     }
     r.hard_s = lap();
@@ -3299,6 +3365,10 @@ struct GourdonRun {
     double lm_s = 0, ac_s = 0, d_s = 0, b_s = 0;
 };
 
+// Tests: 1 leaves A + C and B out (0, so pi(N) is wrong), for D alone at large N.
+#ifndef COUNT_D_ONLY_SET
+#define COUNT_D_ONLY_SET 0
+#endif
 template <typename T>
 GourdonRun pi_gourdon(T N, uint64_t y, const Counter& C, unsigned threads, uint64_t seg_bits, uint64_t seg_max_bits) {
     GourdonRun R;
@@ -3316,11 +3386,11 @@ GourdonRun pi_gourdon(T N, uint64_t y, const Counter& C, unsigned threads, uint6
     R.lm_s = lap();
     R.g = gourdon_terms(N, y, C, lm, threads);
     lap();
-    const T ac = gourdon_ac(N, y, R.g.k, R.g.x_star, C, threads, R.ac_st);
+    const T ac = COUNT_D_ONLY_SET ? T(0) : gourdon_ac(N, y, R.g.k, R.g.x_star, C, threads, R.ac_st);
     R.ac_s = lap();
     const uint64_t d_from = std::max<uint64_t>(R.g.k, TINY);
     if constexpr (WIDE<T>)
-        R.lmo = y > INT32_MAX ? phi_lmo<T, true>(N, a, y, C, lm, threads, seg_bits, seg_max_bits, d_from)
+        R.lmo = y > LMO_NBASE_FROM_SET ? phi_lmo<T, true>(N, a, y, C, lm, threads, seg_bits, seg_max_bits, d_from)
                               : phi_lmo<T, false>(N, a, y, C, lm, threads, seg_bits, seg_max_bits, d_from);
     else
         R.lmo = phi_lmo(N, a, y, C, lm, threads, seg_bits, seg_max_bits, d_from);
@@ -3328,8 +3398,8 @@ GourdonRun pi_gourdon(T N, uint64_t y, const Counter& C, unsigned threads, uint6
     R.d_s = lap();
     // B = sum over y < p <= sqrt(N) of pi(N / p) = P2 + the pi(p - 1) it
     // subtracts: pi(p_i - 1) = i for i in [a, pi(sqrt N)).
-    R.pass = p2_by_sieve(N, a, pi_sqrtx, C, threads);
-    const T b = static_cast<T>(R.pass.p2) + T(a + pi_sqrtx - 1) * (pi_sqrtx - a) / 2;
+    if (!COUNT_D_ONLY_SET) R.pass = p2_by_sieve(N, a, pi_sqrtx, C, threads);
+    const T b = COUNT_D_ONLY_SET ? T(0) : static_cast<T>(R.pass.p2) + T(a + pi_sqrtx - 1) * (pi_sqrtx - a) / 2;
     R.b_s = lap();
     R.ac = ac;
     R.b = b;

@@ -45,7 +45,7 @@ GIT_DESC := $(shell git describe --always --dirty 2>/dev/null || echo "?")
 COMPOSE_ENV := -e ERATOSTENES_COMMIT=$(GIT_DESC)
 
 .PHONY: all portable debug clean fclean re docker run variant \
-        test benchmark benchmark-tails benchmark-count benchmark-mini benchmark-ab benchmark-print docker-dev docker-test \
+        test test-count benchmark benchmark-tails benchmark-count benchmark-mini benchmark-ab benchmark-print docker-dev docker-test \
         docker-benchmark docker-benchmark-tails docker-benchmark-mini docker-benchmark-ab \
         docker-benchmark-print
 
@@ -117,6 +117,14 @@ run:
 # errors (scripts/test.sh). THREADS=N fixes the thread count.
 test: $(BIN) $(BIN_COUNT)
 	./scripts/test.sh
+
+# count term by term (scripts/test_count.sh): its variants (vector paths,
+# no hyperbola, other kernels, every size threshold lowered) built side by
+# side, each term equal across them and B/Phi0/Sigma equal to primecount's.
+# CASES/VARIANTS/THREADS/TERMS/DEEP from the environment.
+# Example: CASES="1e23" VARIANTS="default nowalk" TERMS=0 make test-count
+test-count:
+	bash scripts/test_count.sh
 
 # eratostenes vs primesieve, count mode (scripts/benchmark.sh): the tables
 # of docs/BENCHMARK.md and the README. THREADS/SEGMENT/REPS/WARMUP from
