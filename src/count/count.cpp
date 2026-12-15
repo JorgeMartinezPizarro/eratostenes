@@ -1074,10 +1074,25 @@ constexpr uint64_t LMO_DIRECT_Q = LMO_DIRECT_Q_SET;
 #endif
 // Tests: 1 gives D's odd chunks an E-core cluster's segments (32 KiB, no walk
 // by vectors) wherever they run, so that every run mixes the two the same
-// way, as a hybrid's runs each do their own way.
+// way, as a hybrid's runs each do their own way. 2 draws each chunk's share
+// instead from $ERA_SEG_SEED (default 1), so that a sweep of seeds covers the
+// mixes a hybrid's runs make: on a hybrid a chunk takes the segments of the
+// core that runs it, so the mix, and with it D's segments, moves from run to
+// run, while 1 fixes one mix of the many.
 #ifndef LMO_SEG_MIX_SET
 #define LMO_SEG_MIX_SET 0
 #endif
+// Chunk k's share under LMO_SEG_MIX_SET=2: splitmix64 of the seed and k.
+inline bool seg_mix_small(uint64_t seed, uint64_t k) {
+    uint64_t z = seed + 0x9E3779B97F4A7C15ull * (k + 1);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return ((z ^ (z >> 31)) & 1) != 0;
+}
+inline uint64_t seg_mix_seed() {
+    const char* const e = LMO_SEG_MIX_SET == 2 ? std::getenv("ERA_SEG_SEED") : nullptr;
+    return e && *e ? std::strtoull(e, nullptr, 10) : 1;
+}
 // Tests: 1 writes D's hard leaves level by level to the file $COUNT_D_LEVELS
 // (default d_levels.txt): its prime, hyperbola (h) and wide (w), the sieve's
 // part (leaves and events, the chunks before them included), the hyperbola's
@@ -2269,6 +2284,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
         };
         std::vector<HypQ> hq(nl);
         std::vector<uint64_t> chunk_ev(nchunks, 0);
+        [[maybe_unused]] const uint64_t seg_seed = seg_mix_seed();
         std::atomic<uint64_t> next{0};
         const unsigned workers = static_cast<unsigned>(std::min<uint64_t>(std::max(1u, threads), nchunks));
         std::vector<std::exception_ptr> errors(workers);
@@ -2309,7 +2325,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                     // At most this CPU's cap: a smaller power of 2 still divides the chunk.
                     // The walk by vectors (LMO_VWALK_SET 2) too: not where the L2 is shared.
                     LmoCpu here = lmo_cpu_here();
-                    if (LMO_SEG_MIX_SET && k % 2) {
+                    if (LMO_SEG_MIX_SET == 2 ? seg_mix_small(seg_seed, k) : (LMO_SEG_MIX_SET && k % 2)) {
                         here.seg_kib = 32;
                         here.shared_l2 = true;
                     }
