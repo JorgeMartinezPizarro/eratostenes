@@ -1434,9 +1434,15 @@ inline constexpr Pack8Table PACK8 = make_pack8();
 static_assert(LMO_LEAF_SPAN_BITS_SET >= 8 && LMO_LEAF_SPAN_BITS_SET <= 32, "n in 32 bits past the base");
 
 // A level opens a new candidate tier once its prime is this many times the
-// last tier's threshold (4 beat 2 by 1-3% at 1e17-1e18).
+// last tier's threshold, so it sets how many tier bitmaps there are (nt)
+// and with them nt * y / 30 bytes. The time is flat in it: 8 steps from 2
+// to 4096 (nt 12 down to 1) span 0.95% at 1e19 and 0.75% at 1e20 on the
+// dev PC, under one step's own spread, and on the 255HX step 4 (nt 7) and
+// step 4096 (nt 2) sit 0.07% apart in median against a 4-6% spread of
+// their own. 64 is the default for the memory: at 1e25 it holds the peak
+// at 54.88 GiB where 4 needs 63.5 (see docs/RESEARCH.md).
 #ifndef LMO_TIER_STEP_SET
-#define LMO_TIER_STEP_SET 4
+#define LMO_TIER_STEP_SET 64
 #endif
 constexpr uint64_t LMO_TIER_STEP = LMO_TIER_STEP_SET;
 // Hard leaves are taken in batches of up to this many per level and segment

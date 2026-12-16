@@ -3684,6 +3684,16 @@ needs those six further bitmaps, 63.5 GiB, which does not fit. The default is ke
 because every table in BENCHMARK.md and every primecount comparison was taken at 4, not because
 4 measured better than 64 anywhere.
 
+**Confirmed on a second machine (2026-12-17).** On the 255HX (8P+12E, 20 threads, no SMT), after
+warming with six 1e20 runs, eight interleaved rounds of step 4 (nt 7) against step 4096 (nt 2) at
+1e20: medians 29.519 against 29.541 s (+0.07%), means 29.690 against 29.819 (+0.43%), each
+config's own spread 4.3% and 5.9%. Round 1 is the maximum of both configs (31.013 and 33.812)
+despite the warm-up, so the first measured round is still outside the steady regime even after six
+runs - the rounds below drop it. Two machines of different architecture now say the same thing, so
+the one argument for keeping the default at 4 (the tables were taken there) falls: a flat time
+means those tables hold at 64 too, and what is left is the memory.
+
+
 ### The prime list, compressed by blocks: 2.06 bytes a prime (2026-12-16)
 
 Memory, not cores, is what decides how far pi(N) reaches: the tables are read-only lookups, so
