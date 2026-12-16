@@ -135,7 +135,7 @@
 #include "arg_parser.hpp"
 #include "base_sieve.hpp"
 #include "colors.hpp"
-#include "count/plist.hpp"
+#include "plist.hpp"
 #include "presieve.hpp"
 #include "progress.hpp"
 #include "segment_sieve.hpp"
@@ -468,7 +468,7 @@ constexpr W240Table W240 = make_w240();
 
 // The sieve's result and phi on it. The list: the primes up to sqrt(N) (with
 // Gourdon only up to max(y, N^(3/8)), every prime it lists), in increasing
-// order, compressed by blocks (PrimeList, src/count/plist.hpp: y may pass
+// order, compressed by blocks (PrimeList, src/plist.hpp: y may pass
 // 2^32, so 64 bits a prime would be the second table of the whole algorithm),
 // and UINT64_MAX past the last, above any quotient phi meets, for the loops
 // that read one index ahead; pi(p - 1) for a listed p is its index. The count
@@ -480,6 +480,29 @@ constexpr W240Table W240 = make_w240();
 #ifndef COUNT_CHECK_UPTO
 #define COUNT_CHECK_UPTO 0 // 1: Counter::upto throws past limit (tests)
 #endif
+// ERA_MEM=1: cada tabla grande dice por stderr lo que reserva, segun su
+// propia capacidad, y cuanto es por unidad de y. Lo que el sistema acabe
+// dando (VmHWM) sera mas: esa diferencia es sobrecarga del asignador y de
+// las paginas tocadas, y verla aparte es justo el punto. Un modelo escrito
+// a mano ya fallo por 23 GiB a 1e25 (docs/RESEARCH.md).
+inline bool mem_on() {
+    static const bool on = [] {
+        const char* const e = std::getenv("ERA_MEM");
+        return e && *e && *e != '0';
+    }();
+    return on;
+}
+inline uint64_t mem_y = 0; // y, para la columna de bytes por unidad de y
+inline std::atomic<uint64_t> mem_total{0};
+inline void mem_note(const char* name, uint64_t bytes) {
+    if (!mem_on()) return;
+    const uint64_t t = mem_total.fetch_add(bytes) + bytes;
+    std::fprintf(stderr, "  mem %-20s %9.3f GiB  %6.3f B/y   (suma %8.3f GiB)\n", name,
+                 static_cast<double>(bytes) / 1073741824.0,
+                 mem_y ? static_cast<double>(bytes) / static_cast<double>(mem_y) : 0.0,
+                 static_cast<double>(t) / 1073741824.0);
+}
+
 struct Counter {
     std::vector<uint64_t> bits; // the bitmap's words, then a sentinel 0
     std::vector<uint16_t> rel;  // per word (the sentinel's too): bitmap primes before it in its block
@@ -1603,6 +1626,7 @@ struct LmTable {
     uint64_t n = 0;
     explicit LmTable(uint64_t count) : b(3 * count + PAD), n(count) { std::memset(b.data() + 3 * count, 0, PAD); }
     uint64_t size() const { return n; }
+    uint64_t bytes() const { return b.capacity(); }
     const uint8_t* data() const { return b.data(); } // entry k at 3 k
     int32_t operator[](uint64_t k) const { return lm_entry(b.data() + 3 * k); }
     void set(uint64_t k, int32_t v) {

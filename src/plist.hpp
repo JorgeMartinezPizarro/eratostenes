@@ -68,6 +68,14 @@ public:
 
     uint64_t size() const { return n_; }
 
+    uint64_t bytes() const {
+#if COUNT_PLIST_SET
+        return c_.capacity() * sizeof(uint16_t) + a_.capacity() * sizeof(uint64_t);
+#else
+        return v_.capacity() * sizeof(uint64_t);
+#endif
+    }
+
     // El primer indice j < n con p[j] > v, y n si no lo hay: la busqueda
     // binaria va sobre las anclas, que son 128 veces menos, y despues camina
     // dentro del bloque. Sustituye a upper_bound sobre la lista plana.
