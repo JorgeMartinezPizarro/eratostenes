@@ -3672,8 +3672,78 @@ largest table that fits on this machine agrees with the small ones. At 1e25's de
 215.6 (y = 4.645e10, y/30 = 1.442 GiB) the chain gives nt = 9 at step 4 and nt = 3 at step 64,
 so 12.98 against 4.33 GiB of bitmaps over a fixed 52.2 GiB (lm 34.6, prime list 14.1,
 index and accumulators ~3.5): 65.2 against 56.5 GiB, which is what decides whether 1e25 fits a
-62.6 GiB machine. The default is kept for now because every table in BENCHMARK.md and every
-primecount comparison was taken at 4, not because 4 measured better than 64 anywhere.
+62.6 GiB machine. Measured on the i5-13500 (62.6 GiB, 20 threads, Linux, 2026-12-16), not
+extrapolated: `1e22 --alpha 2157` gives y = 4.647e10, 1e25's own y, and its levels reach p =
+316,223, so the chain 17 - 1,091 - 69,827 gives nt = 3 there and at 1e25 too (the next threshold
+is 4,468,939, past both N^(1/4)). Same y and same bitmaps, so that run's peak is 1e25's: pi right
+(201,467,286,689,315,906,290), 2,464.9 s, **peak 54.88 GiB** against the 56.5 modelled, 2.9% high.
+`VmHWM` held 51.83 GiB through A+C and stepped to 54.88 on entering D, 3.05 GiB where three
+bitmaps are 4.33: A+C's buffers are freed and D reuses the pages, so the step measures
+`tiers - freed` and not nt. 1e25 with step 64 leaves 7.7 GiB of headroom; with the default 4 it
+needs those six further bitmaps, 63.5 GiB, which does not fit. The default is kept for now
+because every table in BENCHMARK.md and every primecount comparison was taken at 4, not because
+4 measured better than 64 anywhere.
+
+### The prime list, compressed by blocks: 2.06 bytes a prime (2026-12-16)
+
+Memory, not cores, is what decides how far pi(N) reaches: the tables are read-only lookups, so
+the threads of one node share them but two nodes each need a full copy. Parallelism multiplies
+the memory and divides only the time, which makes every byte per unit of y a hard gate and every
+core an invoice. Of the 1.269 B/y measured at y = 4.645e10, the prime list is 0.326 (25.7%,
+14.1 GiB), second only to the mu/lpf table.
+
+The list only ever gets read, so it is kept by blocks: an anchor of 64 bits every 128 primes and,
+per prime, its cumulative distance from that anchor in 16 bits, in halves (every prime but 2 is
+odd, so the distance between two of them is even). The index 0, the 2, sits apart: its gap to the
+3 is the only odd one.
+
+Two encodings were written and measured apart from count, validated against the plain vector over
+the 190 million primes below 4e9 (every index, a full cursor pass and seeks to four points):
+
+| | B/prime | memory | sequential | random |
+|---|---:|---:|---:|---:|
+| gaps of 1 byte, 255 escaping to 2 | 1.234 | 6.48x less | 1.84x | 5.99x slower |
+| cumulative from the anchor, 2 bytes | 2.063 | 3.88x less | 1.44x | 1.09x |
+
+The cumulative, not the gap to the previous prime, because p[j] is then two loads and an add that
+do not depend on p[j - 1]: `v += 2 * d` is a dependency chain, and that alone costs the gap
+encoding six times the random access. The 16 bits have room to spare - the largest cumulative
+inside a block below 4e9 was 1,870 of 65,535, and it grows with the logarithm - so the escape the
+gap encoding needs does not exist here.
+
+Routing it into count took 58 lines: of the 48 uses, the 30 indexed lines compile unchanged on
+`operator[]` and only the 13 raw-pointer lines needed work - seven local aliases (one of them
+`--stream-sigma`'s), three helper signatures
+(`recip_quot`, `sum_pi_pairs`, `sum_pi_pairs_fp`), the checksum hook, and the two STL searches.
+`prime_after`'s `upper_bound` and `--stream-sigma`'s `lower_bound` became methods that binary
+search the anchors (128 times fewer) and then walk inside the block. The stored sentinel
+`p[n] = UINT64_MAX` is gone: `operator[]` returns it past the last index, for the loops that read
+one index ahead and compare against it.
+
+`COUNT_PLIST_SET=0` builds the plain 64-bit list from the same source, for A/B. pi agrees exactly
+between the two at 1e10, 1e12, 1e13, 1e14 and 1e15, and the nine variants of `make test-count`
+pass at 1e12 and 1e14 with every term equal across variants and B/Phi0/Sigma equal to
+primecount's.
+
+A unit test of the two searches against the STL's, over every value up to 1e7, caught a real bug
+that the suite could not: `upper_bound(v, n)` with n below the list's size searched all the
+anchors and could return an index past n. Since p ascends, the answer is `min(J, n)`. Both calls
+in count pass `C.n`, the full size, so it would never have fired there - a latent trap, found
+because the test covered what the callers happen not to use.
+
+On the dev PC (12 threads, three interleaved rounds at 1e20 after a 40 s warm-up, one round at
+1e21), with pi right and identical in all eight runs:
+
+| | 1e20 time | 1e20 peak | 1e21 time | 1e21 peak |
+|---|---:|---:|---:|---:|
+| plain | 54.0 / 53.6 / 54.1 -> 53.90 s | 972 MiB | 213.3 s | 1.822 GiB |
+| compressed | 54.5 / 53.6 / 53.6 -> 53.90 s | 848 MiB | 214.1 s | 1.515 GiB |
+
+The 1e20 means are identical; 1e21's +0.8 s is one round against one, so it measures nothing. The
+saving matches the arithmetic to the byte: at 1e21 the list is 425 MiB and 74.2% of it goes, 315
+MiB predicted against 307 measured (124 against 125 at 1e20). So the list costs 25.8% of what it
+did and the time is unchanged, which takes 1e25's peak from the 54.88 GiB measured on the server
+to about 44.4, and 1e30's 4.58 TiB to 3.71 (3.07 with the mod 2310 wheel on top).
 
 ## Open threads
 

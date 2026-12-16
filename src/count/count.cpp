@@ -135,6 +135,7 @@
 #include "arg_parser.hpp"
 #include "base_sieve.hpp"
 #include "colors.hpp"
+#include "count/plist.hpp"
 #include "presieve.hpp"
 #include "progress.hpp"
 #include "segment_sieve.hpp"
@@ -467,8 +468,10 @@ constexpr W240Table W240 = make_w240();
 
 // The sieve's result and phi on it. The list: the primes up to sqrt(N) (with
 // Gourdon only up to max(y, N^(3/8)), every prime it lists), in increasing
-// order, as 64-bit values (y may pass 2^32), then a sentinel above any
-// quotient phi meets; pi(p - 1) for a listed p is its index. The count
+// order, compressed by blocks (PrimeList, src/count/plist.hpp: y may pass
+// 2^32, so 64 bits a prime would be the second table of the whole algorithm),
+// and UINT64_MAX past the last, above any quotient phi meets, for the loops
+// that read one index ahead; pi(p - 1) for a listed p is its index. The count
 // table: pi(v) at any v <= limit, one word, its count and one popcount. With
 // Gourdon it stops where the list does (limit = list_to): A + C and B read the
 // numbers past it, up to sqrt(N) = top, from windows sieved as they go
@@ -481,8 +484,8 @@ struct Counter {
     std::vector<uint64_t> bits; // the bitmap's words, then a sentinel 0
     std::vector<uint16_t> rel;  // per word (the sentinel's too): bitmap primes before it in its block
     std::vector<uint64_t> blk;  // per block of PI_BLOCK words: bitmap primes before it
-    std::vector<uint64_t> p; // size n + 1, p[n] = UINT64_MAX
-    uint64_t n = 0;          // primes listed
+    PrimeList p;    // size n, and p[j] = UINT64_MAX from j = n on
+    uint64_t n = 0; // primes listed
     uint64_t limit = 0;      // the bitmap's last number: sqrt(N), or list_to (see above)
     uint64_t top = 0, pi_top = 0;             // sqrt(N), pi(sqrt(N))
     std::shared_ptr<const Presieve> presieve; // the windows past limit: the pre-sieve
@@ -727,9 +730,8 @@ std::vector<uint64_t> pi_points(const Counter& C, const std::vector<uint64_t>& v
 // The first prime past v, for v < top with a prime in (v, top]: from the list,
 // else the bitmap (limit = top), else small windows past v.
 uint64_t prime_after(const Counter& C, uint64_t v) {
-    const uint64_t* const e = C.p.data() + C.n;
-    const uint64_t* const it = std::upper_bound(C.p.data(), e, v);
-    if (it != e) return *it;
+    const uint64_t j = C.p.upper_bound(v, C.n);
+    if (j < C.n) return C.p[j];
     const uint64_t k0 = wheel_count_upto(v), k_top = wheel_count_upto(C.top); // the first index past v
     if (C.limit == C.top) {
         for (uint64_t k = k0; k < k_top; ++k)
@@ -1091,8 +1093,13 @@ inline bool seg_mix_small(uint64_t seed, uint64_t k) {
     return ((z ^ (z >> 31)) & 1) != 0;
 }
 inline uint64_t seg_mix_seed() {
-    const char* const e = LMO_SEG_MIX_SET == 2 ? std::getenv("ERA_SEG_SEED") : nullptr;
-    return e && *e ? std::strtoull(e, nullptr, 10) : 1;
+    // if constexpr, not a folded nullptr: with the hook off GCC 13 reads the
+    // dead strtoull(nullptr) of a ternary and warns (-Wnonnull).
+    if constexpr (LMO_SEG_MIX_SET == 2) {
+        const char* const e = std::getenv("ERA_SEG_SEED");
+        if (e && *e) return std::strtoull(e, nullptr, 10);
+    }
+    return 1;
 }
 // Tests: 1 writes D's hard leaves level by level to the file $COUNT_D_LEVELS
 // (default d_levels.txt): its prime, hyperbola (h) and wide (w), the sieve's
@@ -1693,7 +1700,7 @@ struct Recips {
 constexpr uint64_t RECIP_BITS = RECIP_BITS_SET;
 static_assert(RECIP_BITS >= 1 && RECIP_BITS <= 60, "the reciprocals' exact range");
 template <bool BIG>
-inline uint64_t recip_quot(const uint64_t* m, const uint8_t* sh, const uint64_t* p, uint64_t n, uint64_t j) {
+inline uint64_t recip_quot(const uint64_t* m, const uint8_t* sh, const PrimeList& p, uint64_t n, uint64_t j) {
     const uint64_t q = static_cast<uint64_t>((static_cast<unsigned __int128>(n) * m[j]) >> 64) >> sh[j];
     if constexpr (BIG) return q - (n - q * p[j] >= p[j]); // n - q p_j wraps past 2^63 when q is one too large
     return q;
@@ -1722,7 +1729,7 @@ template <bool BIG>
 uint64_t sum_pi_recip(const Counter& C, const Recips& R, uint64_t X, uint64_t lo, uint64_t hi) {
     const uint64_t* const m = R.m.data();
     const uint8_t* const sh = R.sh.data();
-    const uint64_t* const p = C.p.data();
+    const PrimeList& p = C.p;
     auto q = [&](uint64_t i) __attribute__((always_inline)) { return recip_quot<BIG>(m, sh, p, X, i); };
     uint64_t s = 0, j = lo;
     for (; j + 4 <= hi; j += 4) s += C.upto(q(j)) + C.upto(q(j + 1)) + C.upto(q(j + 2)) + C.upto(q(j + 3));
@@ -1733,7 +1740,7 @@ uint64_t sum_pi_quot(const Counter& C, const Recips& R, uint64_t X, uint64_t lo,
     if (hi <= R.size())
         return X < (uint64_t{1} << RECIP_BITS) ? sum_pi_recip<false>(C, R, X, lo, hi) : sum_pi_recip<true>(C, R, X, lo, hi);
     uint64_t s = 0, j = lo;
-    const uint64_t* const p = C.p.data();
+    const PrimeList& p = C.p;
     for (; j + 4 <= hi; j += 4)
         s += C.upto(X / p[j]) + C.upto(X / p[j + 1]) + C.upto(X / p[j + 2]) + C.upto(X / p[j + 3]);
     for (; j < hi; ++j) s += C.upto(X / p[j]);
@@ -1773,7 +1780,7 @@ template <bool BIG>
 uint64_t sum_pi_desc2(const Counter& C, const Recips& R, uint64_t X, uint64_t Y, uint64_t lo, uint64_t hi) {
     const uint64_t* const m = R.m.data();
     const uint8_t* const sh = R.sh.data();
-    const uint64_t* const p = C.p.data();
+    const PrimeList& p = C.p;
     PiDown a{C}, b{C};
     uint64_t s = 0;
     for (uint64_t j = lo; j < hi; ++j) s += 2 * a(recip_quot<BIG>(m, sh, p, X, j)) + b(recip_quot<BIG>(m, sh, p, Y, j));
@@ -1783,7 +1790,7 @@ uint64_t sum_pi_desc2(const Counter& C, const Recips& R, uint64_t X, uint64_t Y,
 // and its low 64 bits, the quotients below y < 2^52), and Y / p_j = (X / p_j)
 // / q by q's reciprocal, as Recips's.
 [[gnu::noinline]] uint64_t sum_pi_desc2_fp(const Counter& C, double xd, uint64_t xl, uint64_t q, uint64_t lo, uint64_t hi) {
-    const uint64_t* const p = C.p.data();
+    const PrimeList& p = C.p;
     const uint64_t sq = std::max<uint64_t>(64, 60 + (64 - static_cast<uint64_t>(__builtin_clzll(q - 1))));
     const u128 one = u128{1} << sq;
     const uint64_t mq = static_cast<uint64_t>(one / q + (one % q != 0)), shq = sq - 64;
@@ -1848,7 +1855,7 @@ struct PiPairs {
 };
 // sum_pi_recip with every quotient in S's segment.
 template <bool BIG>
-uint64_t sum_pi_pairs(const PiPairs& S, const Recips& R, const uint64_t* p, uint64_t X, uint64_t lo, uint64_t hi) {
+uint64_t sum_pi_pairs(const PiPairs& S, const Recips& R, const PrimeList& p, uint64_t X, uint64_t lo, uint64_t hi) {
     const uint64_t* const m = R.m.data();
     const uint8_t* const sh = R.sh.data();
     const uint16_t* const u = S.u.data();
@@ -1862,7 +1869,8 @@ uint64_t sum_pi_pairs(const PiPairs& S, const Recips& R, const uint64_t* p, uint
     return s;
 }
 // sum_pi_pairs for X past 2^64, as sum_pi_quot_fp.
-[[gnu::noinline]] uint64_t sum_pi_pairs_fp(const PiPairs& S, const uint64_t* p, double xd, uint64_t xl, uint64_t lo, uint64_t hi) {
+[[gnu::noinline]] uint64_t sum_pi_pairs_fp(const PiPairs& S, const PrimeList& p, double xd, uint64_t xl,
+                                           uint64_t lo, uint64_t hi) {
     const uint16_t* const u = S.u.data();
     uint64_t s = (hi - lo) * S.base;
     for (uint64_t j = lo; j < hi; ++j) s += u[(div_fp(xd, xl, p[j]) - S.low1) >> 1];
@@ -2234,7 +2242,8 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
             tsum = {{"mu/lpf table", lm.data(), 3 * lm.size(), 0},
                     {"candidate tiers", tbits.data(), tbits.size() * 8, 0},
                     {"count index", C.bits.data(), C.bits.size() * 8, 0},
-                    {"prime list", C.p.data(), C.n * 8, 0}};
+                    {"prime list", C.p.cum_data(), C.p.cum_bytes(), 0},
+                    {"prime list anchors", C.p.anchor_data(), C.p.anchor_bytes(), 0}};
             for (TableSum& t : tsum) t.sum = table_sum(t.p, t.bytes, threads);
         }
         // v by the fast division (leaf_bits) needs v < 2^52 and n < 2^52,
@@ -3397,10 +3406,11 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
                     if (lo >= hi) continue;
                     uint64_t s;
                     if (e.wide)
-                        s = by_seg ? sum_pi_pairs_fp(pairs, C.p.data(), e.xd, X, lo, hi) : sum_pi_quot_fp(C, e.xd, X, lo, hi);
+                        s = by_seg ? sum_pi_pairs_fp(pairs, C.p, e.xd, X, lo, hi)
+                                   : sum_pi_quot_fp(C, e.xd, X, lo, hi);
                     else if (by_seg && hi <= R.size())
-                        s = X < (uint64_t{1} << RECIP_BITS) ? sum_pi_pairs<false>(pairs, R, C.p.data(), X, lo, hi)
-                                                            : sum_pi_pairs<true>(pairs, R, C.p.data(), X, lo, hi);
+                        s = X < (uint64_t{1} << RECIP_BITS) ? sum_pi_pairs<false>(pairs, R, C.p, X, lo, hi)
+                                                            : sum_pi_pairs<true>(pairs, R, C.p, X, lo, hi);
                     else if (!win)
                         s = sum_pi_quot(C, R, X, lo, hi);
                     else // make_recips covers every range's hi: never past the index
@@ -3520,7 +3530,7 @@ Result pi_parallel(uint64_t n, uint64_t y, const Counter& C, unsigned threads, b
     }
     const uint64_t a = C.upto(y); // T(N) = p[0..a), the primes up to y
     const uint64_t b = C.upto(isqrt(n));
-    const uint64_t* p = C.p.data();
+    const PrimeList& p = C.p;
 
     struct Task {
         uint64_t x;   // also its size: the larger, the longer it takes
@@ -3752,7 +3762,7 @@ u128 sigma_formula(T N, uint64_t y, const Counter& C, uint64_t x_star, size_t i0
     s += (A - B) * (A - B - 1) / 2;                                             // Sigma1
     s += A * (B - Cc - Cc * (Cc - 3) / 2 + D * (D - 3) / 2);                    // Sigma2
     s += B * (B - 1) * (2 * B - 1) / 6 - B - D * (D - 1) * (2 * D - 1) / 6 + D; // Sigma3
-    const uint64_t* p = C.p.data();
+    const PrimeList& p = C.p;
     I s4 = 0, s5 = 0, s6 = 0;
     for (size_t i = i0; i < i1; ++i) {
         const uint64_t pp = p[i];
@@ -3772,8 +3782,8 @@ template <typename T>
 void run_stream_sigma(T N, uint64_t y, const Counter& C, unsigned threads) {
     const uint64_t x13 = icbrt(N), x14 = isqrt(isqrt(N)), ny = div64(N, y), sqrtx = isqrt(N), sqrt_xy = isqrt(ny);
     const uint64_t x_star = std::clamp<uint64_t>(std::max(ny / y, x14), 1, y);
-    const uint64_t* p = C.p.data();
-    const size_t i0 = static_cast<size_t>(std::lower_bound(p, p + C.n, x_star + 1) - p);
+    const PrimeList& p = C.p;
+    const size_t i0 = static_cast<size_t>(C.p.lower_bound(x_star + 1, C.n));
     size_t i1 = i0;
     while (i1 < C.n && p[i1] <= x13) ++i1;
 
@@ -3920,7 +3930,6 @@ int main(int argc, char** argv) {
             if (q <= sq) C.p.push_back(q);
         base.for_each(0, list_to + 1, [&](uint64_t q) { C.p.push_back(q); });
         C.n = C.p.size();
-        C.p.push_back(UINT64_MAX);
         // The bitmap moved in, the sentinel in the room the sieve left for it;
         // each block's counts in parallel, then the blocks' prefix sums.
         const uint64_t W = base.bits.size() + 1, nb = (W + PI_BLOCK - 1) / PI_BLOCK;
