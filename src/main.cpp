@@ -42,6 +42,7 @@
 #include "colors.hpp"
 #include "platform.hpp"
 #include "presieve.hpp"
+#include "progress.hpp"
 #include "segment_sieve.hpp"
 #include "sinks.hpp"
 #include "tuning.hpp"
@@ -192,42 +193,6 @@ static void sieve_chunk(ChunkRange range, uint64_t span_end_k, const TierSet& t,
     if ((range.high - range.low) % t.width == 0) slot->next_k = range.high;
 }
 
-// The progress line of one pass: a thread that prints the share of wheel
-// indices sieved (k) every 500 ms. The destructor wakes it at once (so the
-// pass's reported time doesn't wait for a tick) and joins it, also when a
-// worker exception unwinds past it.
-class Progress {
-public:
-    Progress(const Colors& C, const char* label, uint64_t total)
-        : th_([this, &C, label, total] { run(C, label, total); }) {}
-    ~Progress() {
-        { std::lock_guard<std::mutex> lk(mu_); done_ = true; }
-        cv_.notify_all();
-        th_.join();
-    }
-    Progress(const Progress&) = delete;
-    Progress& operator=(const Progress&) = delete;
-
-    std::atomic<uint64_t> k{0};
-
-private:
-    void run(const Colors& C, const char* label, uint64_t total) {
-        using namespace std::chrono_literals;
-        std::unique_lock<std::mutex> lk(mu_);
-        while (!cv_.wait_for(lk, 500ms, [&] { return done_; })) {
-            const uint64_t d = k.load(std::memory_order_relaxed);
-            const double pct = total ? std::min(100.0, 100.0 * d / total) : 100.0;
-            std::fprintf(stderr, "\r  %s%s:%s %s%5.1f%%%s   ", C.label, label, C.reset, C.time, pct, C.reset);
-            std::fflush(stderr);
-        }
-        std::fprintf(stderr, "\r  %s%s:%s %s100.0%%%s   \n", C.label, label, C.reset, C.time, C.reset);
-    }
-
-    std::mutex mu_;
-    std::condition_variable cv_;
-    bool done_ = false;
-    std::thread th_; // last: starts once the members above exist
-};
 
 // Spawns 'workers' OS threads over the chunks in `ranges`, calls fn(i) once
 // for every chunk index, then joins them all and rethrows the first exception

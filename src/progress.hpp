@@ -1,0 +1,190 @@
+#pragma once
+
+// The progress line of one pass: a thread that prints, every tick, the share
+// of the work claimed, the time gone and an estimate of the time left. A pass
+// with hours of CPU in it is otherwise silent until it ends, which at 1e24 is
+// hours of not knowing whether it is a tenth of the way or nine tenths.
+//
+// It reads the pass's OWN atomic counter, the one its workers already bump to
+// claim their next piece, so a pass needs no change beyond building one of
+// these next to that counter. The counter runs ahead of the work finished, by
+// at most one piece per thread, which at thousands of pieces does not show.
+//
+// Quiet where it would only be noise: nothing is printed before QUIET_FOR has
+// passed, so the short passes of a small N stay silent, and nothing at all
+// when ERA_PROGRESS=0.
+//
+// On a terminal the line is rewritten in place every 500 ms. Redirected to a
+// log it would then be one endless line, so there it prints one line every 30
+// s instead: a run of hours leaves a readable trail of a few hundred lines.
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <string>
+#include <thread>
+
+#include "colors.hpp"
+#include "platform.hpp"
+
+namespace progress_detail {
+
+// "45s", "12m34s", "3h07m": two units at most, the large one first.
+inline std::string hms(double s) {
+    if (s < 0 || s > 1e9) return "?";
+    const uint64_t t = static_cast<uint64_t>(s + 0.5);
+    char b[32];
+    if (t < 60)
+        std::snprintf(b, sizeof b, "%llus", static_cast<unsigned long long>(t));
+    else if (t < 3600)
+        std::snprintf(b, sizeof b, "%llum%02llus", static_cast<unsigned long long>(t / 60),
+                      static_cast<unsigned long long>(t % 60));
+    else
+        std::snprintf(b, sizeof b, "%lluh%02llum", static_cast<unsigned long long>(t / 3600),
+                      static_cast<unsigned long long>(t % 3600 / 60));
+    return b;
+}
+
+// A pass that has no Colors at hand (count's terms) gets this one.
+inline const Colors& colors() {
+    static const Colors c(stderr_supports_color());
+    return c;
+}
+
+inline bool wanted() {
+    const char* const e = std::getenv("ERA_PROGRESS");
+    return !(e && e[0] == '0');
+}
+
+} // namespace progress_detail
+
+class Progress {
+public:
+    // Watches `done` as it climbs to `total`. `label` names the pass. With
+    // total 0 only the time gone is printed. `clear_at_end` wipes the line
+    // instead of leaving a last one, for a pass that reports itself anyway.
+    // A template, because the passes count in atomic<uint64_t> and in
+    // atomic<size_t>, which need not be the same type.
+    template <class U>
+    Progress(const Colors& colors, const char* label, const std::atomic<U>& done, uint64_t total,
+             bool clear_at_end = true)
+        : C_(colors), label_(label), src_(&done), total_(total), clear_(clear_at_end),
+          on_(progress_detail::wanted()), t0_(Clock::now()) {
+        read_ = [](const void* p) {
+            return static_cast<uint64_t>(static_cast<const std::atomic<U>*>(p)->load(std::memory_order_relaxed));
+        };
+        if (on_) th_ = std::thread([this] { run(); });
+    }
+    // The same, for a pass with no counter of its own: it bumps this->k.
+    Progress(const Colors& colors, const char* label, uint64_t total, bool clear_at_end = false)
+        : C_(colors), label_(label), src_(nullptr), total_(total), clear_(clear_at_end),
+          on_(progress_detail::wanted()), t0_(Clock::now()) {
+        if (on_) th_ = std::thread([this] { run(); });
+    }
+    // Wakes the thread at once, so the pass's own reported time does not wait
+    // for a tick, and joins it, also while a worker's exception unwinds past.
+    ~Progress() {
+        if (!on_) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            done_ = true;
+        }
+        cv_.notify_all();
+        th_.join();
+    }
+    Progress(const Progress&) = delete;
+    Progress& operator=(const Progress&) = delete;
+
+    double seconds() const { return std::chrono::duration<double>(Clock::now() - t0_).count(); }
+
+    // The same two, for a pass with no Colors of its own.
+    template <class U>
+    Progress(const char* label, const std::atomic<U>& done, uint64_t total, bool clear_at_end = true)
+        : Progress(progress_detail::colors(), label, done, total, clear_at_end) {}
+    Progress(const char* label, uint64_t total, bool clear_at_end = false)
+        : Progress(progress_detail::colors(), label, total, clear_at_end) {}
+
+    std::atomic<uint64_t> k{0}; // the second constructor's counter
+
+private:
+    using Clock = std::chrono::steady_clock;
+
+    uint64_t claimed() const {
+        return src_ ? read_(src_) : k.load(std::memory_order_relaxed);
+    }
+
+    void run() {
+        using namespace std::chrono_literals;
+        const bool tty = platform::is_terminal(stderr);
+        // Woken often, but printing only every `every` seconds: a terminal
+        // takes a rewritten line twice a second, a log one every half minute.
+        // The first line comes as soon as QUIET_FOR has passed either way, so
+        // a pass of a few seconds says something instead of nothing.
+        constexpr double QUIET_FOR = 2.0;
+        const double every = tty ? 0.5 : 30.0;
+        double rate = 0, last_s = 0, last_print = 0;
+        uint64_t last_k = 0;
+        bool printed = false;
+        std::unique_lock<std::mutex> lk(mu_);
+        while (!cv_.wait_for(lk, std::chrono::milliseconds(250), [this] { return done_; })) {
+            const double s = seconds();
+            if (s < QUIET_FOR) continue;
+            if (printed && s - last_print < every) continue;
+            last_print = s;
+            const uint64_t d = claimed();
+            // The rate, smoothed: a pass whose pieces grow (D's chunks do)
+            // would be badly served by the average since the start.
+            // The first line does not estimate: its interval starts at 0 and
+            // takes in the pass's own setup, so its rate is not the pass's.
+            if (printed && s > last_s) {
+                const double inst = static_cast<double>(d - last_k) / (s - last_s);
+                rate = rate > 0 ? 0.7 * rate + 0.3 * inst : inst;
+            }
+            last_k = d;
+            last_s = s;
+            std::string left = "?";
+            if (total_ && rate > 0 && d < total_)
+                left = progress_detail::hms(static_cast<double>(total_ - d) / rate);
+            else if (total_ && d >= total_)
+                left = "0s";
+            if (total_)
+                std::fprintf(stderr, "%s  %s%s:%s %s%5.1f%%%s  %s, ~%s left%s", tty ? "\r" : "", C_.label, label_,
+                             C_.reset, C_.time, 100.0 * static_cast<double>(d) / static_cast<double>(total_), C_.reset,
+                             progress_detail::hms(s).c_str(), left.c_str(), tty ? "   " : "");
+            else
+                std::fprintf(stderr, "%s  %s%s:%s %s%s%s%s", tty ? "\r" : "", C_.label, label_, C_.reset, C_.time,
+                             progress_detail::hms(s).c_str(), C_.reset, tty ? "   " : "");
+            if (!tty) std::fputc('\n', stderr);
+            std::fflush(stderr);
+            printed = true;
+        }
+        if (!printed && clear_) return; // it never spoke, so it leaves nothing behind
+        if (clear_) {
+            if (tty) std::fprintf(stderr, "\r%78s\r", "");
+        } else if (tty) {
+            std::fprintf(stderr, "\r  %s%s:%s %s100.0%%  %s%s   \n", C_.label, label_, C_.reset, C_.time,
+                         progress_detail::hms(seconds()).c_str(), C_.reset);
+        } else {
+            std::fprintf(stderr, "  %s%s:%s %s100.0%%  %s%s\n", C_.label, label_, C_.reset, C_.time,
+                         progress_detail::hms(seconds()).c_str(), C_.reset);
+        }
+        std::fflush(stderr);
+    }
+
+    const Colors& C_;
+    const char* label_;
+    const void* src_;                             // the pass's own counter, if any
+    uint64_t (*read_)(const void*) = nullptr;     // how to read it
+    uint64_t total_;
+    bool clear_;
+    bool on_;
+    Clock::time_point t0_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool done_ = false;
+    std::thread th_; // last: starts once the members above exist
+};

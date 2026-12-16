@@ -3638,6 +3638,43 @@ needs N > 2^(7k/6) at any alpha (q above both y^(1/3) and N / y^2, below N / 2^k
 from ~3e22, past 2^66 from ~1.5e23, past 2^68 from ~8e23. Those take a large machine:
 `CASES="1e23; 1e24" VARIANTS="default nowalk" TERMS=0 make test-count`.
 
+### count's candidate tiers: the time is flat from 1 to 13 bitmaps (measured, 2026-12-16)
+
+Native, dev PC (GCC 16.2.0, `-O3 -march=native`, 12 threads), D's own clock so the process's
+start is out of it, 3 interleaved rounds per point, pi right in all 48 runs. A copy of count.cpp
+outside the repo prints `nt`, so the tier count is read and not modelled:
+
+| `LMO_TIER_STEP_SET` | 2 | 4 | 8 | 16 | 64 | 256 | 1024 | 4096 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1e19: nt | 12 | 6 | 4 | 3 | 2 | 2 | 2 | 1 |
+| D median | 6.876 | 6.827 | 6.833 | 6.833 | 6.818 | 6.840 | 6.833 | 6.883 |
+| 1e20: nt | 13 | 7 | 5 | 4 | 3 | 2 | 2 | 2 |
+| D median | 26.469 | 26.388 | 26.437 | 26.466 | 26.497 | 26.435 | 26.587 | 26.531 |
+
+The whole range is 0.95% at 1e19 and 0.75% at 1e20, under one configuration's own spread (step
+256 at 1e19 runs 6.808-6.891, 1.2%). At 1e19 steps 64, 256 and 1024 all give nt = 2 with
+thresholds 1,091, 4,357 and 17,417: the second bitmap goes from helping every level past the
+180th to helping the top 3% of 5,697, a factor 16 of selectivity, and D does not move. The
+comment's own claim (4 over 2 by 1-3% at 1e17-1e18) does not reproduce: 9 rounds give 0.492
+against 0.489 s at 1e17 (+0.6%, and step 4's spread is 0.8% against step 2's 4.5%) and 1.819
+against 1.821 s at 1e18, where the sign flips. nt = 1 is not "no filter": the one bitmap still
+marks lpf past the first level's prime, 17, which cuts (6/7)(10/11)(12/13)(16/17) = 32% of the n
+coprime to 30, and every tier after it removes a ~1/ln p slice of what is left. So the first
+bitmap does the work and the rest are refinements that pay for nothing measurable here.
+
+Memory is exact, not a model: tiers take nt * y/30 bytes, and the thresholds are a deterministic
+chain from 17, cut at p_max = N^(1/4) -- step 4 gives 17, 71, 293, 1,181, 4,729, 18,917, 75,679,
+302,723, 1,210,897 and step 64 gives 17, 1,091, 69,827, 4,468,939. Four of those are confirmed
+against the measured `nt` and last threshold (1e19 and 1e20, steps 4 and 64). At 1e21 `--alpha
+1630` (y = 1.63e10, y/30 = 0.506 GiB) the peaks were 21.86, 20.35 and 19.84 GiB for steps 4, 16
+and 64, whose differences are 2.98 and 3.99 tiers, and D was 409.0, 404.4 and 404.5 s: the
+largest table that fits on this machine agrees with the small ones. At 1e25's default alpha
+215.6 (y = 4.645e10, y/30 = 1.442 GiB) the chain gives nt = 9 at step 4 and nt = 3 at step 64,
+so 12.98 against 4.33 GiB of bitmaps over a fixed 52.2 GiB (lm 34.6, prime list 14.1,
+index and accumulators ~3.5): 65.2 against 56.5 GiB, which is what decides whether 1e25 fits a
+62.6 GiB machine. The default is kept for now because every table in BENCHMARK.md and every
+primecount comparison was taken at 4, not because 4 measured better than 64 anywhere.
+
 ## Open threads
 
 Where the time still goes, and what nothing measured so far has fixed:
@@ -3707,6 +3744,26 @@ Where the time still goes, and what nothing measured so far has fixed:
   are exact there (400 million divisors at 11 levels from q = 2897 to 54193, against 128-bit
   division), and every build of `make test-count` agrees up to 1e20, the AVX2 walk with the wide
   path forced too, and the hybrid's mix ([entry](#count-term-by-term-9-builds-every-size-threshold-lowered-kept-2026-12-14)).
+  Since, on the dev PC (native Windows, 31.9 GiB, 2026-12-16): neither commit named a fix changes
+  the arithmetic. edc5fef is `test-count`, the hooks and `COUNT_D_LEVELS_SET`; its one code change
+  (`<= UINT32_MAX` to `< (1 << LMO_LEAF_SPAN_BITS_SET)`) is the same at the default 32. e724929 is
+  the seeded chunk mix, inert unless built with `-DLMO_SEG_MIX_SET=2`. The server's right 1e24 at
+  e724929 (13372.5 s, against dc38e7b's 13295.0 and 13277.7, 0.7%) therefore ran the arithmetic of
+  the two wrong ones. Their assemblies differ by 250 instructions of 99,467, all of it the dead
+  scaffolding of edc5fef's zero-sized vectors and a stack frame moved 8 bytes; that cuts both ways,
+  since a layout change can hide a stray write as easily as expose one. Three structural candidates
+  for what is new at 1e24 are refuted. The wheel index past 2^32, forced at 1e21 `--alpha 1630`
+  (y = 1.63e10, index 4,346,666,666, so 51,699,370 past 2^32): pi right, 19.84 GiB peak against
+  ~20.8 modelled, D 608.3 s of 983.5 s. The wide hyperbola, forced from 40 bits at 1e16-1e20: equal
+  to the narrow path digit for digit, only the level's flag changing from h to hw. NBASE: true since
+  ~1e22, which is right. Nine forced-path builds (walk 0/1/2, NBASE, wide, 8-bit spans, scalar
+  leaves, and the combinations) agree at 1e17-1e20 over 36 runs: pi right, D equal to base, levels
+  equal field by field. The four tables are unchanged across the hard leaves at 1e18
+  (`COUNT_TABLE_CHECK_SET`, whose checksum catches all of 20,000 single-bit flips and 5,000 word
+  swaps). 1e15-1e19 by 2 builds, 2 thread counts and 6 chunk seeds: 384 passes, 0 failures. No
+  condition reproducible here fails, which bounds the rate and does not find the bug: 3 right runs
+  bound it only below 63.2% at 95% confidence, 10 below 25.9%. Untested is the whole combination at
+  1e24 itself, by the differential of walk 0 against walk 1 on the server.
 - **count at 1e15-1e16 on the 20-thread hybrids**: the i5-13500 (Linux) and the 255HX (Windows),
   b517c00, are 1.28x primecount at 1e15 (12-18 ms behind) and 1.05-1.13x at 1e16, level from 1e17
   to 1e20 (0.93-1.01x); the dev PC wins there. The 255HX at 5479111 (one run, other jobs on it):

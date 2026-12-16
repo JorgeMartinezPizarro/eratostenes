@@ -136,6 +136,7 @@
 #include "base_sieve.hpp"
 #include "colors.hpp"
 #include "presieve.hpp"
+#include "progress.hpp"
 #include "segment_sieve.hpp"
 #include "tuning.hpp"
 #include "wheel.hpp"
@@ -1628,6 +1629,7 @@ LmTable mu_lpf_table(uint64_t y, const Counter& C, unsigned threads) {
     constexpr uint64_t BLOCK = WHEEL_MOD * 2048;
     const uint64_t nb = (y + 1 + BLOCK - 1) / BLOCK;
     std::atomic<uint64_t> next{0};
+    Progress pg("mu/lpf table", next, nb);
     auto work = [&]() {
         std::vector<uint64_t> prod(BLOCK);
         std::vector<uint32_t> lp(BLOCK);
@@ -1881,6 +1883,36 @@ struct HardLevel {
     uint64_t pi_p = 0; // pi(p)
 };
 
+// Tests: 1 checksums the tables the hard leaves only read (the mu/lpf table,
+// the candidate tiers, the count index's bitmap and the prime list) before
+// the pass and after it, and reports on stderr any that changed under way.
+// They are ~28 GB at 1e24 and a pass takes hours: a run whose terms are wrong
+// with every table intact leaves the fault in the arithmetic, one that finds
+// a table changed leaves it in a stray write or in the memory itself.
+#ifndef COUNT_TABLE_CHECK_SET
+#define COUNT_TABLE_CHECK_SET 0
+#endif
+// A table's bytes, 8 at a time, each word mixed with its index so that a
+// swap or a move of two words shows. Both passes fold the same way.
+inline uint64_t table_sum(const void* p, uint64_t bytes, unsigned threads) {
+    const unsigned tw = std::max(1u, threads);
+    const uint64_t words = bytes / 8;
+    std::vector<uint64_t> part(tw, 0);
+    run_workers(tw, [&](unsigned w) {
+        uint64_t s = 0;
+        for (uint64_t i = uint64_t{w} * words / tw, e = uint64_t{w + 1} * words / tw; i < e; ++i) {
+            uint64_t v;
+            std::memcpy(&v, static_cast<const uint8_t*>(p) + 8 * i, 8);
+            s += (v ^ (i * 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull;
+        }
+        part[w] = s;
+    });
+    uint64_t s = 0;
+    for (const uint64_t v : part) s += v;
+    for (uint64_t i = words * 8; i < bytes; ++i) s += static_cast<const uint8_t*>(p)[i];
+    return s;
+}
+
 // d_from > 0: Gourdon's D only, the hard leaves of the levels from d_from
 // (>= 6) on; phi is then their sum. A 128-bit N comes only with d_from > 0.
 // Every leaf's v is below N / y < 2^64; a level's N / p may not be. NBASE:
@@ -2101,6 +2133,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
             if (!hl.empty()) {
                 const Recips R = make_recips(C, C.upto(h_top), threads);
                 std::atomic<size_t> nx{0};
+                Progress pg_e("D prepass", nx, hl.size());
                 const unsigned ew = std::max(1u, threads);
                 std::vector<T> es(ew, 0);
                 std::vector<uint64_t> en(ew, 0);
@@ -2172,6 +2205,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
             const unsigned tw = std::max(1u, threads);
             const uint64_t pieces = std::min<uint64_t>(uint64_t{tw} * 8, std::max<uint64_t>(1, kw / 64));
             std::atomic<uint64_t> nx{0};
+            Progress pg_t("D tiers", nx, pieces);
             run_workers(tw, [&](unsigned) {
                 std::vector<uint64_t> wt(nt);
                 for (uint64_t i; (i = nx.fetch_add(1, std::memory_order_relaxed)) < pieces;)
@@ -2187,6 +2221,22 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
             });
         }
         const uint8_t* const lmd = lm.data();
+        // COUNT_TABLE_CHECK_SET: the tables the pass below only reads, as they
+        // stand before it (their PAD and sentinels left out).
+        struct TableSum {
+            const char* name;
+            const void* p;
+            uint64_t bytes;
+            uint64_t sum;
+        };
+        [[maybe_unused]] std::vector<TableSum> tsum;
+        if constexpr (COUNT_TABLE_CHECK_SET) {
+            tsum = {{"mu/lpf table", lm.data(), 3 * lm.size(), 0},
+                    {"candidate tiers", tbits.data(), tbits.size() * 8, 0},
+                    {"count index", C.bits.data(), C.bits.size() * 8, 0},
+                    {"prime list", C.p.data(), C.n * 8, 0}};
+            for (TableSum& t : tsum) t.sum = table_sum(t.p, t.bytes, threads);
+        }
         // v by the fast division (leaf_bits) needs v < 2^52 and n < 2^52,
         // past 2^64 too (below it the walk is always narrow).
         const bool narrow_ok = r.top < (uint64_t{1} << 52) && y < (uint64_t{1} << 52);
@@ -2286,6 +2336,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
         std::vector<uint64_t> chunk_ev(nchunks, 0);
         [[maybe_unused]] const uint64_t seg_seed = seg_mix_seed();
         std::atomic<uint64_t> next{0};
+        Progress pg_d("D", next, nchunks);
         const unsigned workers = static_cast<unsigned>(std::min<uint64_t>(std::max(1u, threads), nchunks));
         std::vector<std::exception_ptr> errors(workers);
         std::vector<T> dlev(COUNT_D_LEVELS_SET ? size_t{workers} * nl : 0); // per worker and level: its chunks' sums
@@ -2919,6 +2970,17 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
         run_workers(workers, work);
         for (auto& e : errors)
             if (e) std::rethrow_exception(e);
+        if constexpr (COUNT_TABLE_CHECK_SET) {
+            uint64_t changed = 0;
+            for (const TableSum& t : tsum) {
+                if (table_sum(t.p, t.bytes, threads) == t.sum) continue;
+                ++changed;
+                std::fprintf(stderr, "            the %s CHANGED during the hard leaves (%s bytes)\n", t.name,
+                             thousands(t.bytes).c_str());
+            }
+            std::fprintf(stderr, "            %llu of %zu tables changed during the hard leaves\n",
+                         static_cast<unsigned long long>(changed), tsum.size());
+        }
         std::vector<uint64_t> before(nl, 0); // each level's numbers left in the chunks before k
         std::vector<T> dsv(COUNT_D_LEVELS_SET ? nl : 0), dhy(COUNT_D_LEVELS_SET ? nl : 0); // per level: the sieve's part, the closing term
         if constexpr (COUNT_D_LEVELS_SET)
@@ -3064,6 +3126,7 @@ GourdonTerms gourdon_terms(T N, uint64_t y, const Counter& C, const LmTable& lm,
         const uint64_t K = g.k, ky = lm.size(); // p_k >= 5: N >= GOURDON_MIN
         const uint64_t blocks = std::max<uint64_t>(1, std::min<uint64_t>(y / 4096, uint64_t{threads} * 16));
         std::atomic<uint64_t> next{0};
+        Progress pg("Phi0", next, blocks);
         const unsigned workers = static_cast<unsigned>(std::min<uint64_t>(std::max(1u, threads), blocks));
         std::vector<T> sums(workers, 0);
         const uint64_t nhi = static_cast<uint64_t>(u128{N} >> 64); // n <= nhi: N / n past 2^64
@@ -3256,6 +3319,7 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
     // worker taking a segment of window k waits until it is sieved. The others
     // go on meanwhile.
     std::atomic<uint64_t> next{0};
+    Progress pg("A + C", next, n1 + nseg);
     const uint64_t nwin = phase.size() - 2;
     PiWindow buf[2];
     uint64_t base_next = 0; // the bitmap primes before the next window to sieve
@@ -3865,6 +3929,7 @@ int main(int argc, char** argv) {
         C.rel.resize(W);
         C.blk.assign(nb + 1, 0);
         std::atomic<uint64_t> nx{0};
+        Progress pg("count index", nx, nb);
         run_workers(std::max(1u, threads), [&](unsigned) {
             for (uint64_t b; (b = nx.fetch_add(1, std::memory_order_relaxed)) < nb;) {
                 uint64_t c = 0;
