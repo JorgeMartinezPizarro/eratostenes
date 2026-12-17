@@ -19,6 +19,7 @@
 // s instead: a run of hours leaves a readable trail of a few hundred lines.
 
 #include <atomic>
+#include <functional>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -118,6 +119,19 @@ public:
         label2_ = second_label;
     }
 
+    // The tasks of a pass need not cost the same, and then counting them
+    // says little: A + C's first segments each do thousands of times the
+    // work of its last, so at 1e22 its estimate peaked at 56 h for a pass
+    // of 345 s. `prefix(d)` is the work in the pass's first d tasks, in
+    // any unit, and the percentage and the estimate then go by it. It is
+    // called from the printing thread a few times a second, while the pass
+    // runs, so it must be cheap and must not touch the pass's own state.
+    // Call it before the pass starts; whatever it reads must outlive this.
+    void weigh(std::function<double(uint64_t)> prefix) {
+        std::lock_guard<std::mutex> lk(mu_);
+        w_ = std::move(prefix);
+    }
+
     std::atomic<uint64_t> k{0}; // the second constructor's counter
 
 private:
@@ -137,7 +151,7 @@ private:
         constexpr double QUIET_FOR = 2.0;
         const double every = tty ? 0.5 : 30.0;
         double rate = 0, last_s = 0, last_print = 0;
-        uint64_t last_k = 0;
+        double last_k = 0;
         bool printed = false, was_second = false;
         std::unique_lock<std::mutex> lk(mu_);
         while (!cv_.wait_for(lk, std::chrono::milliseconds(250), [this] { return done_; })) {
@@ -152,34 +166,37 @@ private:
             // and their rate, extrapolated to it, gave an ETA 300 times
             // too long at 1e25 (docs/RESEARCH.md).
             const bool second = split_ && d >= split_;
+            const char* const lbl = second ? label2_ : label_;
+            const uint64_t lo = second ? split_ : 0;
+            const uint64_t hi = second ? total_ : split_ ? split_ : total_;
+            // By the caller's weight where it gave one, else by task count.
+            const double dd = w_ ? w_(std::min(d, total_)) - w_(lo) : static_cast<double>(d - lo);
+            const double tt = w_ ? w_(hi) - w_(lo) : static_cast<double>(hi - lo);
             if (second != was_second) {
                 was_second = second;
                 rate = 0;
-                last_k = d;
+                last_k = dd;
                 last_s = s;
                 printed = false; // the second kind's first line estimates nothing either
             }
-            const char* const lbl = second ? label2_ : label_;
-            const uint64_t dd = second ? d - split_ : d;
-            const uint64_t tt = second ? total_ - split_ : split_ ? split_ : total_;
             // The rate, smoothed: a pass whose pieces grow (D's chunks do)
             // would be badly served by the average since the start.
             // The first line does not estimate: its interval starts at 0 and
             // takes in the pass's own setup, so its rate is not the pass's.
             if (printed && s > last_s) {
-                const double inst = static_cast<double>(d - last_k) / (s - last_s);
+                const double inst = (dd - last_k) / (s - last_s);
                 rate = rate > 0 ? 0.7 * rate + 0.3 * inst : inst;
             }
-            last_k = d;
+            last_k = dd;
             last_s = s;
             std::string left = "?";
-            if (tt && rate > 0 && dd < tt)
-                left = progress_detail::hms(static_cast<double>(tt - dd) / rate);
-            else if (tt && dd >= tt)
+            if (tt > 0 && rate > 0 && dd < tt)
+                left = progress_detail::hms((tt - dd) / rate);
+            else if (tt > 0 && dd >= tt)
                 left = "0s";
-            if (tt)
+            if (tt > 0)
                 std::fprintf(stderr, "%s  %s%s:%s %s%5.1f%%%s  %s, ~%s left%s", tty ? "\r" : "", C_.label, lbl,
-                             C_.reset, C_.time, 100.0 * static_cast<double>(dd) / static_cast<double>(tt), C_.reset,
+                             C_.reset, C_.time, 100.0 * dd / tt, C_.reset,
                              progress_detail::hms(s).c_str(), left.c_str(), tty ? "   " : "");
             else
                 std::fprintf(stderr, "%s  %s%s:%s %s%s%s%s", tty ? "\r" : "", C_.label, lbl, C_.reset, C_.time,
@@ -205,6 +222,7 @@ private:
     const char* label_;
     uint64_t split_ = 0;           // tasks of the first kind, 0: one kind only
     const char* label2_ = nullptr; // what to call the second kind
+    std::function<double(uint64_t)> w_; // work in the first d tasks, empty: count them
     const void* src_;                             // the pass's own counter, if any
     uint64_t (*read_)(const void*) = nullptr;     // how to read it
     uint64_t total_;
