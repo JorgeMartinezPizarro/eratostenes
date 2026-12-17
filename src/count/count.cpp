@@ -3375,6 +3375,17 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
     // 25.7 million tasks at 1e25 for hours.
     Progress pg(n1 ? "A + C leaves" : "A + C", next, n1 + nseg);
     pg.split_at(n1, "A + C segments");
+    // And a segment's cost is the reads it makes, not its existence: the
+    // reads crowd the low v, so at 1e22 the first 0.8% of the segments took
+    // 79% of the pass and counting them put the estimate at 56 h for 345 s.
+    // The read density goes about as 1/v, flattening below a segment's own
+    // width, so the work up to segment k goes as log((v_k + SEG)/SEG): each
+    // segment's own log telescopes into that, leaving nothing to store.
+    pg.weigh([&sb, n1, SEG](uint64_t d) {
+        if (d <= n1) return static_cast<double>(d);
+        return static_cast<double>(n1) +
+               std::log(static_cast<double>(sb[d - n1] + SEG) / static_cast<double>(SEG));
+    });
     const uint64_t nwin = phase.size() - 2;
     PiWindow buf[2];
     uint64_t base_next = 0; // the bitmap primes before the next window to sieve
