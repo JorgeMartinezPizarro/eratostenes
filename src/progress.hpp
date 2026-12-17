@@ -108,6 +108,16 @@ public:
     Progress(const char* label, uint64_t total, bool clear_at_end = false)
         : Progress(progress_detail::colors(), label, total, clear_at_end) {}
 
+    // A pass whose tasks come in two kinds, the slower ones first (A + C
+    // hands out its C1 leaves before its segments), told apart at `k`:
+    // each kind is then reported against its own total. Call it before the
+    // pass starts, and never after.
+    void split_at(uint64_t k_split, const char* second_label) {
+        std::lock_guard<std::mutex> lk(mu_);
+        split_ = k_split;
+        label2_ = second_label;
+    }
+
     std::atomic<uint64_t> k{0}; // the second constructor's counter
 
 private:
@@ -128,7 +138,7 @@ private:
         const double every = tty ? 0.5 : 30.0;
         double rate = 0, last_s = 0, last_print = 0;
         uint64_t last_k = 0;
-        bool printed = false;
+        bool printed = false, was_second = false;
         std::unique_lock<std::mutex> lk(mu_);
         while (!cv_.wait_for(lk, std::chrono::milliseconds(250), [this] { return done_; })) {
             const double s = seconds();
@@ -136,6 +146,22 @@ private:
             if (printed && s - last_print < every) continue;
             last_print = s;
             const uint64_t d = claimed();
+            // Each kind against its own total, with the rate started over
+            // at the boundary: otherwise the first kind's long tasks read
+            // as 0.0% of a count that is almost all of the second kind's,
+            // and their rate, extrapolated to it, gave an ETA 300 times
+            // too long at 1e25 (docs/RESEARCH.md).
+            const bool second = split_ && d >= split_;
+            if (second != was_second) {
+                was_second = second;
+                rate = 0;
+                last_k = d;
+                last_s = s;
+                printed = false; // the second kind's first line estimates nothing either
+            }
+            const char* const lbl = second ? label2_ : label_;
+            const uint64_t dd = second ? d - split_ : d;
+            const uint64_t tt = second ? total_ - split_ : split_ ? split_ : total_;
             // The rate, smoothed: a pass whose pieces grow (D's chunks do)
             // would be badly served by the average since the start.
             // The first line does not estimate: its interval starts at 0 and
@@ -147,16 +173,16 @@ private:
             last_k = d;
             last_s = s;
             std::string left = "?";
-            if (total_ && rate > 0 && d < total_)
-                left = progress_detail::hms(static_cast<double>(total_ - d) / rate);
-            else if (total_ && d >= total_)
+            if (tt && rate > 0 && dd < tt)
+                left = progress_detail::hms(static_cast<double>(tt - dd) / rate);
+            else if (tt && dd >= tt)
                 left = "0s";
-            if (total_)
-                std::fprintf(stderr, "%s  %s%s:%s %s%5.1f%%%s  %s, ~%s left%s", tty ? "\r" : "", C_.label, label_,
-                             C_.reset, C_.time, 100.0 * static_cast<double>(d) / static_cast<double>(total_), C_.reset,
+            if (tt)
+                std::fprintf(stderr, "%s  %s%s:%s %s%5.1f%%%s  %s, ~%s left%s", tty ? "\r" : "", C_.label, lbl,
+                             C_.reset, C_.time, 100.0 * static_cast<double>(dd) / static_cast<double>(tt), C_.reset,
                              progress_detail::hms(s).c_str(), left.c_str(), tty ? "   " : "");
             else
-                std::fprintf(stderr, "%s  %s%s:%s %s%s%s%s", tty ? "\r" : "", C_.label, label_, C_.reset, C_.time,
+                std::fprintf(stderr, "%s  %s%s:%s %s%s%s%s", tty ? "\r" : "", C_.label, lbl, C_.reset, C_.time,
                              progress_detail::hms(s).c_str(), C_.reset, tty ? "   " : "");
             if (!tty) std::fputc('\n', stderr);
             std::fflush(stderr);
@@ -177,6 +203,8 @@ private:
 
     const Colors& C_;
     const char* label_;
+    uint64_t split_ = 0;           // tasks of the first kind, 0: one kind only
+    const char* label2_ = nullptr; // what to call the second kind
     const void* src_;                             // the pass's own counter, if any
     uint64_t (*read_)(const void*) = nullptr;     // how to read it
     uint64_t total_;

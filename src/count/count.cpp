@@ -734,10 +734,17 @@ std::vector<uint64_t> pi_points(const Counter& C, const std::vector<uint64_t>& v
     uint64_t w = index_end_word(C), base = C.before(w);
     const uint64_t w_top = wheel_count_upto(C.top) / 64 + 1, step = pi_window_words(C, threads);
     PiWindow win;
+    // pi(sqrt(N)) when the index stops at y is sieved window by window up
+    // to sqrt(N), and it is count's longest pass with nothing to show for
+    // it: 785 windows and 218 s at 1e25, growing with sqrt(N). A call with
+    // a point inside the index takes no window and prints nothing (Progress
+    // keeps quiet for its first seconds).
+    Progress pg("pi(sqrt N)", w < w_top ? (w_top - w + step - 1) / step : 0, true);
     while (i < vs.size()) {
         if (w >= w_top) throw std::logic_error("count: pi_points past sqrt(N)");
         const uint64_t wb = std::min(w + step, w_top);
         win.fill(C, w, wb, base, threads);
+        pg.k.fetch_add(1, std::memory_order_relaxed);
         for (; i < vs.size(); ++i) {
             const uint64_t k = wheel_count_upto(vs[i]), kw = k >> 6;
             if (kw >= wb) break;
@@ -2238,6 +2245,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
         const size_t nt = th.size();
         const uint64_t ky = lm.size(), kw = ky / 64 + 1; // words per tier
         std::vector<uint64_t, NoInitAlloc<uint64_t>> tbits(nt * kw); // tier t's word i: tbits[t kw + i]
+        mem_note("niveles candidatos", tbits.capacity() * 8);
         {
             // In parallel, by pieces of whole words; every word written.
             const unsigned tw = std::max(1u, threads);
@@ -3311,6 +3319,7 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
         P.push_back(e);
     }
     st.a_primes = P.size() - nc;
+    mem_note("primos de A + C", P.capacity() * sizeof(Prime));
     for (Prime& e : P)
         for (unsigned t = 0; t < e.nr; ++t) {
             e.vmax = std::max(e.vmax, e.q(C.p[e.r[t].lo]));
@@ -3323,6 +3332,7 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
     for (const Prime& e : P)
         for (unsigned t = 0; t < e.nr; ++t) jmax = std::max(jmax, e.r[t].hi);
     const Recips R = make_recips(C, jmax, threads);
+    mem_note("reciprocos", R.m.capacity() * 8 + R.sh.capacity());
     constexpr uint64_t WORD = 64 / WHEEL_SIZE * WHEEL_MOD; // 240 numbers
     const uint64_t SEG = AC_SEG_WORDS * WORD, end = sqrtx + 1;
     // Segments below zb read the count index; past it (limit < top) come
@@ -3341,12 +3351,14 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
     cut(zb);
     std::vector<uint64_t> phase{0, sb.size() - 1}; // phase i: segments [phase[i], phase[i + 1]); 0 on the index
     const uint64_t win_n = pi_window_words(C, threads) * WORD;
+    mem_note("ventanas del indice", 2 * (win_n / WORD + 1) * 10);
     for (uint64_t at = zb; at < end; at += win_n) {
         cut(std::min(end, at + win_n));
         phase.push_back(sb.size() - 1);
     }
     const uint64_t nseg = sb.size() - 1;
     st.segments = nseg;
+    mem_note("cortes de segmento", sb.capacity() * 8);
     const uint64_t i_c1 = std::min(pi_xs, pi_sqrty); // C's leaves p q r: i in [i_c, i_c1)
     const uint64_t n1 = i_c1 > i_c ? i_c1 - i_c : 0; // the p q r first: the longest
     // The tasks in one order (the C1 leaves, the index's segments, then the
@@ -3358,7 +3370,11 @@ T gourdon_ac(T N, uint64_t y, uint64_t k, uint64_t x_star, const Counter& C, uns
     // worker taking a segment of window k waits until it is sieved. The others
     // go on meanwhile.
     std::atomic<uint64_t> next{0};
-    Progress pg("A + C", next, n1 + nseg);
+    // The C1 leaves are the long tasks and they go first, so each kind
+    // gets its own percentage: with one, 8,265 leaves read as 0.0% of
+    // 25.7 million tasks at 1e25 for hours.
+    Progress pg(n1 ? "A + C leaves" : "A + C", next, n1 + nseg);
+    pg.split_at(n1, "A + C segments");
     const uint64_t nwin = phase.size() - 2;
     PiWindow buf[2];
     uint64_t base_next = 0; // the bitmap primes before the next window to sieve
@@ -3503,6 +3519,7 @@ GourdonRun pi_gourdon(T N, uint64_t y, const Counter& C, unsigned threads, uint6
     const uint64_t a = C.upto(y), pi_sqrtx = C.pi_at(isqrt(N));
     R.a = a;
     const LmTable lm = mu_lpf_table(y, C, threads);
+    mem_note("tabla mu/lpf", lm.bytes());
     R.lm_s = lap();
     R.g = gourdon_terms(N, y, C, lm, threads);
     lap();
@@ -3605,6 +3622,7 @@ Result pi_parallel(uint64_t n, uint64_t y, const Counter& C, unsigned threads, b
     if (lmo) {
         const auto t_lm = std::chrono::steady_clock::now();
         const LmTable lm = mu_lpf_table(y, C, threads);
+        mem_note("tabla mu/lpf", lm.bytes());
         const double lm_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_lm).count();
         r.lmo = phi_lmo(n, a, y, C, lm, threads, seg_bits, seg_max_bits);
         r.lmo.ordinary_s += lm_s;
@@ -3921,6 +3939,7 @@ int main(int argc, char** argv) {
     if (alpha <= 0) alpha = gourdon ? alpha_gourdon(n) : lmo ? alpha_default(static_cast<uint64_t>(n)) : 1;
     uint64_t y = cut_y(n, alpha, wide);
     if (gourdon) y = std::min(wide ? sq : std::min(sq, Y_MAX), std::max(y, icbrt(n) + 1)); // Gourdon: N^(1/3) < y <= sqrt(N)
+    mem_y = y;
     // N / y is B's sieve range and D's largest v: at most the sieve's own
     // MAX_LIMIT (just under 2^64), so y > N / MAX_LIMIT (binds only past ~7.9e28
     // with --alpha 1; the default alpha keeps N / y far below up to 2^104).
@@ -3982,6 +4001,9 @@ int main(int argc, char** argv) {
         for (uint64_t b = 0; b < nb; ++b) C.blk[b + 1] += C.blk[b];
         C.blk.pop_back();
     }
+    mem_note("indice de recuento", C.bits.capacity() * 8 + C.rel.capacity() * 2 + C.blk.capacity() * 8);
+    mem_note("lista de primos", C.p.bytes());
+    mem_note("primos de tachado", C.sp.capacity() * 8);
     C.pi_top = index_to < sq ? pi_points(C, {sq}, threads)[0] : C.upto(sq);
     std::fprintf(stderr, "  sieve up to %s (eratostenes base sieve): %s primes, listed up to %s, indexed up to %s   %.3fs\n",
                  thousands(sq).c_str(), thousands(C.pi_top).c_str(), thousands(list_to).c_str(), thousands(index_to).c_str(),
