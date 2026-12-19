@@ -183,12 +183,25 @@ private:
             // would be badly served by the average since the start.
             // The first line does not estimate: its interval starts at 0 and
             // takes in the pass's own setup, so its rate is not the pass's.
-            if (printed && s > last_s) {
-                const double inst = (dd - last_k) / (s - last_s);
+            // The rate's window is not the printing interval. On a terminal
+            // that interval is half a second, and a pass whose tasks take
+            // longer than that would mostly sample windows where nothing
+            // finished at all: each of those decays the rate by 0.7, so the
+            // estimate climbs by 1.43 every half second until a task lands and
+            // it collapses again. At 1e25 A + C swung between 1200 h and
+            // 25000 h that way, and printed "?" whenever the rate reached 0.
+            // So the window grows until it holds a couple of seconds and a
+            // visible piece of the pass. RATE_STALE still reports a pass that
+            // has genuinely stopped, after a minute instead of at once.
+            constexpr double RATE_SPAN = 2.0, RATE_STALE = 60.0, RATE_PART = 0.002;
+            const double span = s - last_s;
+            if (printed && span >= RATE_SPAN &&
+                (dd - last_k >= RATE_PART * tt || dd >= tt || span >= RATE_STALE)) {
+                const double inst = (dd - last_k) / span;
                 rate = rate > 0 ? 0.7 * rate + 0.3 * inst : inst;
+                last_k = dd;
+                last_s = s;
             }
-            last_k = dd;
-            last_s = s;
             std::string left = "?";
             if (tt > 0 && rate > 0 && dd < tt)
                 left = progress_detail::hms((tt - dd) / rate);

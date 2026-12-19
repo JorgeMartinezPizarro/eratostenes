@@ -61,18 +61,20 @@ for d in /sys/devices/system/cpu/cpu0/cache/index*; do
 done
 
 # ---------------------------------------------------------------- runs
-t_p=""; c_p=""
-run_ps() { # -> t_p, c_p
+t_p=""; c_p=""; m_p=0
+run_ps() { # -> t_p, c_p, m_p
     local out
-    out=$(primesieve "$START" "$N" --count -t "$THREADS" --time -q 2>&1) || { echo "$out" >&2; exit 1; }
+    run_mem primesieve "$START" "$N" --count -t "$THREADS" --time -q || { echo "$RUN_OUT" >&2; exit 1; }
+    out=$RUN_OUT; m_p=$PEAK_KB
     t_p=$(echo "$out" | sed -nE 's/^Seconds: *([0-9.]+)$/\1/p')
     c_p=$(echo "$out" | grep -oE '^[0-9]+$' | head -1 || true)
 }
-t_e=""; c_e=""; startup=""
-run_e() { # ENVSTRING ARGS... -> t_e, c_e, startup (the config lines of the log)
+t_e=""; c_e=""; startup=""; m_e=0
+run_e() { # ENVSTRING ARGS... -> t_e, c_e, m_e, startup (the config lines of the log)
     local envs=$1; shift
     local out
-    out=$(env $envs "$BIN" "$N" --start "$START" -t "$THREADS" "$@" 2>&1) || { echo "$out" >&2; exit 1; }
+    run_mem env $envs "$BIN" "$N" --start "$START" -t "$THREADS" "$@" || { echo "$RUN_OUT" >&2; exit 1; }
+    out=$RUN_OUT; m_e=$PEAK_KB
     t_e=$(echo "$out" | sed -nE 's/.*total: *([0-9.]+)s.*/\1/p')
     c_e=$(echo "$out" | sed -nE 's/.*Done\. ([0-9,]+) primes.*/\1/p' | tr -d ',')
     startup=$(echo "$out" | grep -E '^Starting|^  (segment|sub-block|sparse cutoff|sparse ring|small cutoff|med64 cutoff|medium-tier prefetchnta)' \
@@ -90,8 +92,8 @@ pair() {
     run_ps
     local ok="ok"; [ "$c_e" = "$c_p" ] || ok="MISMATCH($c_e vs $c_p)"
     r=$(ratio "$t_e" "$t_p")
-    echo "  $label: ${t_e}s vs ${t_p}s $r [$ok]"
-    summary+=("| $label | ${t_e}s | ${t_p}s | $r |")
+    echo "  $label: ${t_e}s vs ${t_p}s $r [$ok]  RAM $(mem_fmt "$m_e") vs $(mem_fmt "$m_p") $(mem_ratio "$m_e" "$m_p")"
+    summary+=("| $label | ${t_e}s | ${t_p}s | $r | $(mem_fmt "$m_e") | $(mem_fmt "$m_p") | $(mem_ratio "$m_e" "$m_p") |")
 }
 
 echo "== eratostenes auto, then primesieve ($THREADS threads each)"
@@ -125,6 +127,6 @@ pair "auto (again)" ""
 echo
 echo "last ${WIDTH_IN} below ${N_IN}, $THREADS threads, single runs, each config paired with its own primesieve run"
 echo
-echo "| config | eratostenes | primesieve | ratio |"
-echo "|---|---:|---:|---:|"
+echo "| config | eratostenes | primesieve | ratio | eratostenes RAM | primesieve RAM | RAM ratio |"
+echo "|---|---:|---:|---:|---:|---:|---:|"
 printf '%s\n' "${summary[@]}"

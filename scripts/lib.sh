@@ -108,3 +108,113 @@ mean_of() {
     printf '%s\n' "$@" | awk -v p="$prec" '{s += $1; n++} END{printf "%." p "f", s / n}'
 }
 
+
+# --- peak memory --------------------------------------------------------
+#
+# What a run needs in RAM is worth as much as what it costs in time -- cores
+# can be rented, memory per node can't -- so every measured run is sampled
+# while it lives and the tables carry the peak next to the time.
+#
+# The peak comes out of /proc, the only source present on both Linux and
+# Windows (MSYS2) without installing anything: neither has GNU time, and
+# MSYS2's getrusage leaves ru_maxrss empty. What /proc offers differs, so
+# the number means a slightly different thing on each:
+#   Linux    VmHWM, the kernel's own high-water mark of the resident set.
+#            It only ever grows, so no sample can overstate it.
+#   Windows  VmRSS only (MSYS2 publishes no VmHWM): the working set at the
+#            instant of the sample, and the largest sample is the peak.
+#            Checked against Windows' own PeakWorkingSet64 over the same
+#            eratostenes 1e12 run: 24.9 MiB sampled vs 24.3 MiB reported.
+# Either way it is a sampled peak, so memory a process holds for less than
+# one sampling interval can slip between two samples. Both programs here
+# allocate early and then sit on a plateau, which is the shape sampling
+# handles well; a brief late spike is what it would miss.
+#
+# And a run can simply be too short to measure: the first sample often lands
+# while the child is still the forked shell, before it has grown into the
+# program, so a run of a few milliseconds gets one sample of a few MiB and
+# nothing else. Reporting that as the peak would be a lie dressed as a
+# number (a 12 ms eratostenes read 0.0 MiB against a real 19.6), so run_mem
+# reports nothing at all -- "?" in the tables -- under MEM_MIN_SAMPLES looks
+# at the process. At the 0.01 s interval it starts with, that is everything
+# under ~50 ms, which is below the point where the time itself means much.
+
+# mem_sample PID [DEPTH] -> sets MEM_KB: the peak resident memory, in kB, of
+# PID and of its descendants down to DEPTH (3 levels), 0 when /proc says
+# nothing. Descendants, because a run can sit under a wrapper (perf stat
+# BIN), where the memory that matters is the wrapped program's.
+# Pure bash on purpose: this runs a few times a second for hours, and a fork
+# per sample would land right next to the thing being measured.
+mem_sample() {
+    local k v h= r= c= kid best=0 depth=${2:-0}
+    { while read -r k v _; do
+          case "$k" in VmHWM:) h=$v ;; VmRSS:) r=$v ;; esac
+      done < "/proc/$1/status"; } 2>/dev/null || { MEM_KB=0; return 0; }
+    v=${h:-$r}
+    if [[ "$v" =~ ^[0-9]+$ ]]; then best=$v; fi
+    if [ "$depth" -lt 3 ]; then
+        # `children` ends without a newline, so read reports EOF having
+        # already assigned: keep what it read instead of clearing it.
+        { read -r c < "/proc/$1/task/$1/children"; } 2>/dev/null || :
+        for kid in $c; do
+            mem_sample "$kid" "$(( depth + 1 ))"
+            if [ "$MEM_KB" -gt "$best" ]; then best=$MEM_KB; fi
+        done
+    fi
+    MEM_KB=$best
+    return 0
+}
+
+# run_mem CMD...: runs CMD with stdout and stderr captured, sampling its peak
+# resident memory as it goes. Sets RUN_OUT (the output, carriage returns
+# stripped, as the Windows builds print them) and PEAK_KB, and returns CMD's
+# own exit status so the caller keeps its own error handling.
+# The interval backs off -- 0.01 s over the first second, then 0.1 s, then
+# 1 s, then 5 s past two minutes -- because a measured run here lasts
+# anything from 40 ms to 19 hours.
+MEM_MIN_SAMPLES=5
+run_mem() {
+    local f pid rc=0 e n_ok=0 t0=$SECONDS
+    f=$(mktemp)
+    "$@" >"$f" 2>&1 &
+    pid=$!
+    PEAK_KB=0
+    while kill -0 "$pid" 2>/dev/null; do
+        mem_sample "$pid"
+        if [ "$MEM_KB" -gt 0 ]; then n_ok=$(( n_ok + 1 )); fi
+        if [ "$MEM_KB" -gt "$PEAK_KB" ]; then PEAK_KB=$MEM_KB; fi
+        e=$(( SECONDS - t0 ))
+        if   (( e < 1 ));   then sleep 0.01
+        elif (( e < 10 ));  then sleep 0.1
+        elif (( e < 120 )); then sleep 1
+        else sleep 5
+        fi
+    done
+    # Too few looks at it to call any of them a peak.
+    if [ "$n_ok" -lt "$MEM_MIN_SAMPLES" ]; then PEAK_KB=0; fi
+    wait "$pid" || rc=$?
+    RUN_OUT=$(tr -d '\r' < "$f")
+    rm -f "$f"
+    return $rc
+}
+
+# mem_fmt KB -> "54.88 GiB" / "24.9 MiB" / "?" when nothing was sampled (a
+# run too short for even one sample).
+mem_fmt() {
+    awk -v k="${1:-0}" 'BEGIN {
+        if (k <= 0) printf "?";
+        else if (k >= 1048576) printf "%.2f GiB", k / 1048576;
+        else printf "%.1f MiB", k / 1024;
+    }'
+}
+
+# mem_ratio A B -> "1.42x", or "N/A" when either side went unsampled.
+mem_ratio() {
+    awk -v a="${1:-0}" -v b="${2:-0}" \
+        'BEGIN{ if (a > 0 && b > 0) printf "%.2fx", a / b; else printf "N/A" }'
+}
+
+# max_of v1 v2 ...: the largest. Peaks across reps are reported as the
+# largest, not the mean: a peak is what the machine had to hold, and
+# averaging it away would hide the round that needed the most.
+max_of() { printf '%s\n' "$@" | awk 'NR == 1 || $1 > m { m = $1 } END { print m + 0 }'; }

@@ -96,23 +96,32 @@ fi
 # What each row shows: the events (in G) where perf works, then wall time (s).
 # The summary judges by the first event, or by wall time without perf or on
 # a hybrid CPU.
+# RAM rides along as one more metric, so an A/B on memory gets the same
+# medians, spreads and verdicts as one on cycles: what a knob costs in RAM
+# is as much a result as what it saves in time.
 if [ $HAVE_PERF = 1 ]; then
-    METRICS=(e1); [ -n "$E2" ] && METRICS+=(e2); METRICS+=(wall)
+    METRICS=(e1); [ -n "$E2" ] && METRICS+=(e2); METRICS+=(wall rss)
 else
-    METRICS=(wall)
+    METRICS=(wall rss)
 fi
-declare -A MLABEL=([e1]="${E1%%:*}" [e2]="${E2%%:*}" [wall]=wall) MUNIT=([e1]=G [e2]=G [wall]=s)
+declare -A MLABEL=([e1]="${E1%%:*}" [e2]="${E2%%:*}" [wall]=wall [rss]=RAM) \
+           MUNIT=([e1]=G [e2]=G [wall]=s [rss]=MiB)
 PRIMARY=wall; [ $HAVE_PERF = 1 ] && [ $HYBRID = 0 ] && PRIMARY=e1
 UNITS=""; for m in "${METRICS[@]}"; do UNITS+="${MUNIT[$m]} "; done
 
 # run_one BIN OPTIONS N START: sets m1 m2 (the events, "-" without perf),
-# wall, cnt and startup (the configuration lines of the startup log). The
-# runs get NO_COLOR, so a FORCE_COLOR meant for this script doesn't put
-# escape codes in the lines it parses.
+# wall, rss (peak resident MiB), cnt and startup (the configuration lines of
+# the startup log). The
+# runs get NO_COLOR (through env, so it reaches the program and not just
+# run_mem), so a FORCE_COLOR meant for this script doesn't put escape codes
+# in the lines it parses.
 run_one() {
     local bin=$1 cfg=$2 n=$3 start=$4 out vals
     if [ $HAVE_PERF = 1 ]; then
-        out=$(NO_COLOR=1 perf stat -x, -e "$EVENTS" "$bin" "$n" --start "$start" -t "$THREADS" $cfg 2>&1) || { echo "$out" >&2; return 1; }
+        # perf stat is the parent here; run_mem follows into the child, so
+        # the memory reported is the binary's and not perf's.
+        run_mem env NO_COLOR=1 perf stat -x, -e "$EVENTS" "$bin" "$n" --start "$start" -t "$THREADS" $cfg || { echo "$RUN_OUT" >&2; return 1; }
+        out=$RUN_OUT
         # Each event's count, summed over the core types of a hybrid CPU.
         vals=$(echo "$out" | awk -F, -v e1="$E1" -v e2="$E2" '
             function norm(s) { sub(/^cpu_[a-z]+\//, "", s); sub(/\/[a-zA-Z]*$/, "", s); sub(/:[a-zA-Z]*$/, "", s); return s }
@@ -120,10 +129,12 @@ run_one() {
             END { printf "%.0f %s\n", v[norm(e1)], e2 == "" ? "-" : sprintf("%.0f", v[norm(e2)]) }')
         read -r m1 m2 _ <<< "$vals"
     else
-        out=$(NO_COLOR=1 "$bin" "$n" --start "$start" -t "$THREADS" $cfg 2>&1) || { echo "$out" >&2; return 1; }
+        run_mem env NO_COLOR=1 "$bin" "$n" --start "$start" -t "$THREADS" $cfg || { echo "$RUN_OUT" >&2; return 1; }
+        out=$RUN_OUT
         m1=-; m2=-
     fi
     m2=${m2:--}
+    rss=$(awk -v k="$PEAK_KB" 'BEGIN{printf "%.1f", k / 1024}')
     wall=$(echo "$out" | sed -nE 's/.*total: *([0-9.]+)s.*/\1/p')
     cnt=$(echo "$out" | sed -nE 's/.*Done\. ([0-9,]+) primes.*/\1/p' | tr -d ',')
     [ -n "$cnt" ] || { echo "$out" >&2; return 1; }
@@ -260,7 +271,7 @@ for N_IN in $NS; do
             if [ "$cnt" != "$ref" ]; then
                 echo "  COUNT MISMATCH at $N_IN: $side run $r counted $cnt, the first run $ref" >&2; exit 1
             fi
-            declare -A val=([e1]=$m1 [e2]=$m2 [wall]=$wall)
+            declare -A val=([e1]=$m1 [e2]=$m2 [wall]=$wall [rss]=$rss)
             for m in "${METRICS[@]}"; do
                 if [ $side = A ]; then AV[$m]+="${val[$m]} "; ra+="${val[$m]} "
                 else BV[$m]+="${val[$m]} "; rb+="${val[$m]} "; fi

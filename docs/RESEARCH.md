@@ -3484,8 +3484,109 @@ unpacking), the table built in 4.18 / 4.27 s, peak RSS 5217 / 4488 MiB (-14%). D
 four. Checked: `make test`, and D's AVX-512, AVX2 (`NO_VPOPCNT`) and scalar (`NO_AVX2_D`) forms
 at 704970-1e20 with --int128, --alpha 3 / 900, -t 1 and --lmo, plus the cap lowered to 2047
 (`LM_CAP_SET`, below pi(y) and above pi(N^(1/4)) at 1e10-1e16), so that saturated entries are
-read: 83 of 83. Left: the wheel of 2310 (480 entries per 2310 numbers, -22% more) needs every
-reader to want lpf(n) > 11, which Gourdon at small N (p_k = 5, 7) does not.
+read: 83 of 83. The wheel of 2310 was left open here, needing every reader to want lpf(n) > 11,
+which Gourdon at small N (p_k = 5, 7) does not; it is the entry below.
+
+### The leaf wheel on 2310: a fifth of the mu/lpf table was unreadable (kept, 2026-12-19)
+
+The table's entries are indexed by the numbers coprime to 30, and 22.08% of them -- those
+divisible by 7 or 11, 1 - (6/7)(10/11) = 17/77 -- can never be read. Every reader discards the
+entries whose |e| = pi(lpf(n)) is at most its level's index: Phi0 at k = min(pi(N^(1/4)), 8),
+D at the levels past k, LMO's ordinary leaves at TINY = 6. So an entry with lpf in {7, 11},
+whose |e| is 4 or 5, is read by nobody once k >= 5, and k >= 5 holds from N = 11^4 = 14641 --
+below which count already falls back to LMO, whose leaves start past p_6 = 13 either way. The
+bound is not an estimate: it is read off the discard test at each of the readers.
+
+So the leaf machinery got an index space of its own, the numbers coprime to LM_MOD = the first
+LM_B primes' product, with LM_B = 5 (mod 2310) the default and 3 (mod 30) still buildable. It
+is deliberately not the sieve's: the count index and D's segment bitmap are sieved and stay on
+30, since Counter::upto's within-word mask would otherwise go from 240 entries to 15 x 308 and
+leave L1. The two uses of wheel_k were separated accordingly -- eight readers plus the builder
+moved to lm_k/lm_number, the six segment-bit computations did not. GOURDON_MIN became
+p_(LM_B)^4, so the fallback and the wheel move together (625 at mod 30, 14641 at mod 2310).
+
+D's walk down the words survives because it reconstructs a leaf's n from a word-relative offset
+table, not a gather: 64 indices and a turn of LM_SIZE realign only every LM_PHASES words (1 at
+mod 30, 3 at 210, 15 at 2310), so the offsets are held per phase, the phase is picked once per
+word, and at one phase the load stays hoisted out of the word loop as before. They are 32 bits
+wide rather than the 16 they need, so the vector walks load a phase's row straight into their
+lanes with no widening (and no dependence on AVX-512BW): 256 bytes live per word. The tier
+bitmaps needed no change at all, being indexed purely by the table's own space.
+
+Measured on the dev PC (i5-11400F, 12 threads, WSL), ERA_MEM=1 at 1e20, alpha 89:
+
+| structure | mod 30 | mod 2310 |
+| --- | --- | --- |
+| mu/lpf table | 0.800 B/y | 0.623 B/y |
+| candidate tiers | 0.100 B/y | 0.078 B/y |
+| everything else | unchanged | unchanged |
+
+0.6234 B/y was what 480/2310 against 8/30 predicted, to the digit, and the tiers followed the
+table's entry count as they must. Peak RSS at 1e20 fell from 847.6 to 778.3 MiB (-8.2%: at that
+N the index windows' fixed 0.313 GiB still dominates). Time did not move -- eight runs ABBA at
+1e20 gave 53.07 s against 53.24 s, pi correct in all eight -- and D alone at 1e21, the term the
+walk belongs to, came out 0.78% fewer instructions and 0.85% fewer cycles for 2310, the 22%
+fewer words to walk paying for the per-phase reload. The wall clock there drifted 5% across the
+session and said nothing. The whole count suite passes at both wheels (10 cases x 9 variants,
+terms equal, B/Phi0/Sigma = primecount's), as do N = 14640 and 14641 across the fallback.
+
+Against the 1.269 B/y total the table model gives 1.0703 (-15.66%), i.e. 1e25 at alpha 215.6
+from 54.90 to 46.30 GiB and 1e26 at alpha 130 from 71.31 to 60.15 -- the first time 1e26 fits
+the server's 62.6 GiB.
+
+### Mod 30030 as well: the AVX2 walk's offset rows leave L1 (tried, reverted, 2026-12-19)
+
+LM_B = 6 (mod 30030, 5760 residues per turn, from N = 13^4 = 28561 -- TINY = 6 is the ceiling,
+since LMO's leaves start past p_6 = 13) takes the table to 0.5754 B/y and the tiers to 0.072, both
+as predicted, for a total of 1.0223 B/y: 1e25 46.30 -> 44.22 GiB, 1e26 at alpha 130 60.15 ->
+57.45. It passes the whole suite (10 cases x 9 variants, terms equal), and N = 28560 / 28561
+agree across the fallback at pi = 3107.
+
+The L1 doubt was concrete: its constexpr tables go to 118 KiB (46 of word offsets, 72 of
+residues) against 48 KiB of L1d here, and mod 30030 had already cost 4-7% on this fleet for the
+sparse multipliers, for leaving L1
+([entry](#sparse-tier-mod-30030-multiplier-wheel-tried-reverted-2026-10-11)). Measured on D alone, where the
+walk lives:
+
+| D only | i5-11400F, 1e21 | i5-1235U E-cores, 1e20 | i5-1235U P-cores |
+| --- | --- | --- | --- |
+| instructions | -0.44% | -0.62% | -0.50% |
+| cycles | **-1.16%** | **-0.29%** | **+0.16%** |
+| L1d load misses | +1.73% | (no such event on atom) | +1.53% |
+
+On those two the misses rise 1.5-1.7% and nowhere get paid for. The Macs say otherwise, and
+they are the reason this is not kept. D alone at 1e19, five runs a wheel on mac2015 and two on
+mac2010:
+
+| D only, 1e19 | i7-4770HQ (2015) | i7-620M (2010) |
+| --- | --- | --- |
+| instructions | +2.31% / +2.40% | -0.06% |
+| cycles | **+2.52% / +2.67%** | -0.06% |
+| L1d load misses | **+7.99% / +8.04%** | +1.71% |
+| L1d miss rate | 11.00 -> 11.63%, 11.38 -> 12.02% | 8.37 -> 8.52% |
+
+The two figures per cell are two modes, not noise: on mac2015 each binary's instruction count
+settles on one of two levels three percent apart, run to run, which is D's segmentation varying
+(seen before at 1e24). Both wheels do it, so the runs have to be paired by mode -- averaged
+blindly, the pairing flips the sign. Within each mode the answer is the same, which is what makes
+it believable. mac2010's counts repeat to nine figures, having fewer threads to split over.
+
+The loser is not "32 KiB of L1d": mac2010 has 32 KiB too and does not move. It is the **AVX2
+vector walk**, and mac2015 is the only machine in the fleet that compiles it -- the gate takes
+AVX-512DQ first and AVX2 only when AVXVNNI is absent, so the 11400F walks by AVX-512, the 1235U
+(which has AVXVNNI) and the 620M (no AVX2) walk scalar. That walk reloads 8 vectors of 32 bytes
+per word out of LM_W64.up, a table that goes from 3.8 KiB at 15 phases to 23 KiB at 90; the
+AVX-512 walk reloads 4 of 64 bytes from a table of the same size but has 48 KiB of L1d to put it
+in, and the scalar walk reads one offset per leaf and does not care. So the 2.5% is paid by one
+kernel on one cache size, and the 4.5% of total RAM it buys does not cover it.
+
+This is also the third time dev + 1235U agreed and a Mac disagreed (the write-combining store
+path is the other,
+[entry](#sparse-tier-the-rings-pushes-through-write-combining-lines-and-non-temporal-stores-tried-reverted-2026-11-25)).
+LM_B_SET = 6 stays buildable and correct; the default stays at 5. Not retried without either a
+per-kernel wheel (the layout would differ by kernel, for 4.5% of RAM) or the AVX2 walk learning
+to rebuild its offsets instead of loading them. Unmeasured: the server, whose walk is AVX-512
+like the dev PC's, so it is expected to gain and was not the question.
 
 ### D per CPU on the hybrids: the P-cores' segments up to 256 KiB and the walk by vectors, the E-cores' 32 KiB without it (kept, 2026-12-14)
 

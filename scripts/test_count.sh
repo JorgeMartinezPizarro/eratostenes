@@ -54,6 +54,7 @@ CXX=${CXX:-g++}
 THREADS=${THREADS:-$(nproc)}
 PRIMECOUNT=${PRIMECOUNT:-primecount}
 TERMS=${TERMS:-1}
+EXTRA=${EXTRA:-} # extra compiler flags for every variant, e.g. -DLM_B_SET=5
 DIR=${DIR:-obj/test-count}
 EXE=
 STATIC=
@@ -130,7 +131,7 @@ echo "Building: $VARIANTS"
 pids=()
 for v in $VARIANTS; do
     # shellcheck disable=SC2086
-    "$CXX" -std=c++20 -O3 -march=native -pthread $STATIC ${FLAGS[$v]} -Isrc src/count/count.cpp \
+    "$CXX" -std=c++20 -O3 -march=native -pthread $STATIC $EXTRA ${FLAGS[$v]} -Isrc src/count/count.cpp \
         -o "$DIR/count_$v$EXE" 2> "$DIR/build_$v.log" &
     pids+=($!)
 done

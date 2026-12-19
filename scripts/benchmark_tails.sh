@@ -13,6 +13,10 @@
 # Both counts must match each other, or the script stops: there is no known
 # pi() table for these windows, so primesieve is the cross-check.
 #
+# Each run's peak resident memory is sampled as it goes (run_mem in
+# scripts/lib.sh) and reported next to its time, which also puts a measured
+# number next to the estimate the memory check below works from.
+#
 # The machine's identity is printed above the table (scripts/machine_info.sh),
 # ready to paste into docs/BENCHMARK.md.
 #
@@ -65,21 +69,23 @@ for n in $NS; do to_dec "$n" >/dev/null || exit 1; done # a typo stops here, not
 warm_up "$BIN" "$THREADS" "$WARMUP"
 clock_start
 
-run_era() { # stop start -> sets t_e, c_e
+run_era() { # stop start -> sets t_e, c_e, m_e
     local out
     seg_args=()
     [ -n "$SEGMENT" ] && seg_args=(-s "$SEGMENT")
-    out=$("$BIN" "$1" --start "$2" -t "$THREADS" "${seg_args[@]}" 2>&1) || { echo "$out" >&2; exit 1; }
+    run_mem "$BIN" "$1" --start "$2" -t "$THREADS" "${seg_args[@]}" || { echo "$RUN_OUT" >&2; exit 1; }
+    out=$RUN_OUT; m_e=$PEAK_KB
     t_e=$(echo "$out" | sed -nE 's/.*total: *([0-9.]+)s.*/\1/p')
     c_e=$(echo "$out" | sed -nE 's/.*Done\. ([0-9,]+) primes.*/\1/p' | tr -d ',')
 }
-run_ps() { # stop start -> sets t_p, c_p
+run_ps() { # stop start -> sets t_p, c_p, m_p
     local out
-    out=$(primesieve "$2" "$1" --count -t "$THREADS" --time -q 2>&1) || { echo "$out" >&2; exit 1; }
+    run_mem primesieve "$2" "$1" --count -t "$THREADS" --time -q || { echo "$RUN_OUT" >&2; exit 1; }
+    out=$RUN_OUT; m_p=$PEAK_KB
     t_p=$(echo "$out" | sed -nE 's/^Seconds: *([0-9.]+)$/\1/p')
     c_p=$(echo "$out" | grep -oE '^[0-9]+$' | head -1 || true)
 }
-declare -A MEAN_E MEAN_P COUNT
+declare -A MEAN_E MEAN_P COUNT MEM_E MEM_P
 for n in $NS; do
     stop=$(to_dec "$n")
     # Both programs keep an 8-byte entry per base prime in each thread's
@@ -104,7 +110,7 @@ for n in $NS; do
     # or the counts differ by the few primes in between. The default windows
     # (N - 1e11) are already multiples of 240.
     start=$(dec_sub "$diff" "$(dec_mod "$diff" 240)")
-    times_e=() times_p=() count=""
+    times_e=() times_p=() mems_e=() mems_p=() count=""
     for ((r = 1; r <= REPS; r++)); do
         if (( r % 2 )); then run_era "$stop" "$start"; run_ps "$stop" "$start"
         else run_ps "$stop" "$start"; run_era "$stop" "$start"; fi
@@ -114,23 +120,29 @@ for n in $NS; do
         fi
         count="$c_e"
         times_e+=("$t_e"); times_p+=("$t_p")
-        echo "  N=$n rep=$r eratostenes=${t_e}s primesieve=${t_p}s ($count primes) [ok]" >&2
+        mems_e+=("$m_e"); mems_p+=("$m_p")
+        echo "  N=$n rep=$r eratostenes=${t_e}s/$(mem_fmt "$m_e") primesieve=${t_p}s/$(mem_fmt "$m_p") ($count primes) [ok]" >&2
     done
     MEAN_E[$n]=$(mean_of 3 "${times_e[@]}")
     MEAN_P[$n]=$(mean_of 3 "${times_p[@]}")
+    MEM_E[$n]=$(max_of "${mems_e[@]}")
+    MEM_P[$n]=$(max_of "${mems_p[@]}")
     COUNT[$n]="$count"
 done
 
 clock_stop
 echo
-bash scripts/machine_info.sh "$THREADS" "last $WIDTH below N, mean of $REPS, pairs interleaved; $CLOCK"
+bash scripts/machine_info.sh "$THREADS" \
+    "last $WIDTH below N, mean of $REPS, pairs interleaved; RAM: peak resident, largest of the $REPS; $CLOCK"
 echo
 # Same layout as README.md's tail table: the window width goes in the header
 # line above, the counts (checked above) stay in the progress lines.
-echo "| N | eratostenes | primesieve | ratio |"
-echo "|---|---:|---:|---:|"
+echo "| N | eratostenes | primesieve | ratio | eratostenes RAM | primesieve RAM | RAM ratio |"
+echo "|---|---:|---:|---:|---:|---:|---:|"
 for n in $NS; do
     [ -n "${COUNT[$n]:-}" ] || continue # skipped for memory
     ratio=$(awk -v a="${MEAN_E[$n]}" -v b="${MEAN_P[$n]}" 'BEGIN{printf "%.2f", a / b}')
-    printf "| %s | %ss | %ss | %sx |\n" "$n" "${MEAN_E[$n]}" "${MEAN_P[$n]}" "$ratio"
+    printf "| %s | %ss | %ss | %sx | %s | %s | %s |\n" "$n" "${MEAN_E[$n]}" "${MEAN_P[$n]}" "$ratio" \
+        "$(mem_fmt "${MEM_E[$n]}")" "$(mem_fmt "${MEM_P[$n]}")" \
+        "$(mem_ratio "${MEM_E[$n]}" "${MEM_P[$n]}")"
 done

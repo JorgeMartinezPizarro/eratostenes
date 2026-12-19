@@ -393,9 +393,12 @@ public:
         return x / PROD[b] * TOT[b] + t_[b][static_cast<uint64_t>(x % PROD[b])];
     }
 
-private:
+    // The first b primes' product and how many residues are coprime to it;
+    // the leaf wheel below picks one of them (LM_MOD, LM_SIZE).
     static constexpr uint64_t PROD[TINY + 1] = {1, 2, 6, 30, 210, 2310, 30030};
     static constexpr uint64_t TOT[TINY + 1] = {1, 1, 2, 8, 48, 480, 5760}; // phi(PROD[b], b)
+
+private:
     template <uint64_t B>
     uint64_t get(uint64_t x) const {
         return x / PROD[B] * TOT[B] + t_[B][x % PROD[B]];
@@ -439,18 +442,106 @@ constexpr K30Table make_k30() {
 constexpr K30Table K30 = make_k30();
 // The numbers <= v coprime to 30: the wheel index of the first one past v.
 inline uint64_t wheel_k(uint64_t v) { return v / WHEEL_MOD * WHEEL_SIZE + K30.v[v % WHEEL_MOD]; }
-// wheel_number(64 i + 63 - j) - 240 i, for j < 64: a 64-bit word of wheel
-// indices spans 240 numbers, here from its top bit down (D's tiers).
-struct W64Table {
-    uint8_t v[64];
+// --- the leaf machinery's own wheel -------------------------------------
+//
+// The mu/lpf table, D's candidate tiers over it and D's walk down them share
+// one index space: the numbers coprime to LM_MOD, LM_SIZE of them per turn.
+// It is not the sieve's -- the count index and D's segment bitmap are sieved
+// and stay on 30 -- and it has one requirement only: the table must hold
+// every n a reader can want. Every reader drops the entries whose pi(lpf(n))
+// is at most its level's index, and the smallest such index is k =
+// min(pi(N^(1/4)), 8) for Gourdon (Phi0 takes the levels up to k and D those
+// past it) or TINY = 6 for LMO's ordinary leaves. So a wheel of the first
+// LM_B primes is correct once k >= LM_B, that is from N = p_(LM_B)^4 --
+// which is exactly GOURDON_MIN, so the two move together.
+//
+// At LM_B = 3 (mod 30, p_3 = 5, the 625 this has always used) the table
+// carries the n divisible by 7 or 11, and from N = 14641 on no reader can
+// read them: 1 - (6/7)(10/11) = 17/77 = 22.08% of it, dead. LM_B = 5 (mod
+// 2310, from N = 11^4 = 14641) leaves them out; below that N count falls
+// back to LMO, whose leaves start past p_6 = 13 either way.
+#ifndef LM_B_SET
+#define LM_B_SET 5
+#endif
+static_assert(LM_B_SET >= 3 && LM_B_SET <= TINY, "a leaf wheel from 30 up to 30030");
+constexpr uint64_t LM_B = LM_B_SET;
+constexpr uint64_t LM_MOD = Tiny::PROD[LM_B];
+constexpr uint64_t LM_SIZE = Tiny::TOT[LM_B];
+constexpr uint64_t LM_PRIME = Tiny::PROD[LM_B] / Tiny::PROD[LM_B - 1]; // p_(LM_B)
+
+constexpr uint64_t lm_gcd(uint64_t a, uint64_t b) { return b ? lm_gcd(b, a % b) : a; }
+// The LM_SIZE residues coprime to LM_MOD, ascending, and for each r in [0,
+// LM_MOD) how many of them are at most r (for lm_k). At mod 2310 that is
+// 5.5 KiB, of which a read touches one entry of each.
+struct LmWheel {
+    uint16_t r[LM_SIZE];
+    uint16_t k[LM_MOD];
 };
-constexpr W64Table make_w64_down() {
-    W64Table t{};
-    for (unsigned j = 0; j < 64; ++j)
-        t.v[j] = static_cast<uint8_t>((63 - j) / WHEEL_SIZE * WHEEL_MOD + WHEEL_R[(63 - j) % WHEEL_SIZE]);
+constexpr LmWheel make_lm_wheel() {
+    LmWheel t{};
+    uint64_t n = 0, c = 0;
+    for (uint64_t v = 0; v < LM_MOD; ++v) {
+        if (v && lm_gcd(v, LM_MOD) == 1) {
+            t.r[n++] = static_cast<uint16_t>(v);
+            ++c;
+        }
+        t.k[v] = static_cast<uint16_t>(c);
+    }
     return t;
 }
-constexpr W64Table W64_DOWN = make_w64_down();
+constexpr LmWheel LM_WHEEL = make_lm_wheel();
+// The k-th number coprime to LM_MOD (k = 0 -> 1), and the index of the first
+// such number past v (so: how many of them there are in [1, v]).
+constexpr uint64_t lm_number(uint64_t k) { return k / LM_SIZE * LM_MOD + LM_WHEEL.r[k % LM_SIZE]; }
+constexpr uint64_t lm_k(uint64_t v) { return v / LM_MOD * LM_SIZE + LM_WHEEL.k[v % LM_MOD]; }
+
+// A 64-bit word of LM indices and a turn of LM_SIZE line up again only every
+// LM_PHASES words (1 at mod 30, 3 at 210, 15 at 2310), so which numbers a
+// word covers depends on where it falls: word i has phase i % LM_PHASES.
+// down[ph][j] is the number of index 64 i + 63 - j less that word's turn base
+// (64 i / LM_SIZE) LM_MOD, and step[ph] is how much the base grows from word
+// i to word i + 1. D walks words downward, so it subtracts the step of the
+// word it moves to. At mod 30 there is one phase, the offsets are the numbers
+// themselves and step is 240, as the walk always had them.
+constexpr uint64_t LM_PHASES = LM_SIZE / lm_gcd(64, LM_SIZE);
+// 32 bits an offset, not the 16 they need: the vector walks then load a
+// phase's row straight into their lanes, with no widening and no dependence
+// on AVX-512BW. One phase's row is 256 bytes, and only one is live per word.
+struct LmW64 {
+    uint32_t down[LM_PHASES][64];
+    uint32_t up[LM_PHASES][64]; // up[ph][o] = down[ph][63 - o], AVX2's order
+    uint16_t step[LM_PHASES];
+};
+constexpr LmW64 make_lm_w64() {
+    LmW64 t{};
+    for (uint64_t ph = 0; ph < LM_PHASES; ++ph) {
+        const uint64_t a = 64 * ph % LM_SIZE; // the word's first index within its turn
+        for (unsigned j = 0; j < 64; ++j) {
+            const uint64_t o = a + 63 - j;
+            t.down[ph][j] = static_cast<uint32_t>(o / LM_SIZE * LM_MOD + LM_WHEEL.r[o % LM_SIZE]);
+        }
+        for (unsigned o = 0; o < 64; ++o) t.up[ph][o] = t.down[ph][63 - o];
+        t.step[ph] = static_cast<uint16_t>((a + 64) / LM_SIZE * LM_MOD);
+    }
+    return t;
+}
+constexpr LmW64 LM_W64 = make_lm_w64();
+// What the walk relies on, stated the way it uses it: word ph (standing for
+// every word of that phase) holds the numbers its offsets claim, up is down
+// reversed, and the turn base grows by step from one word to the next.
+constexpr bool lm_w64_consistent() {
+    for (uint64_t ph = 0; ph < LM_PHASES; ++ph) {
+        const uint64_t base = 64 * ph / LM_SIZE * LM_MOD;
+        for (uint64_t j = 0; j < 64; ++j) {
+            if (LM_W64.down[ph][j] != lm_number(64 * ph + 63 - j) - base) return false;
+            if (LM_W64.up[ph][j] != LM_W64.down[ph][63 - j]) return false;
+        }
+        if (LM_W64.step[ph] != 64 * (ph + 1) / LM_SIZE * LM_MOD - base) return false;
+    }
+    return LM_PHASES > 1 || LM_W64.step[0] == 240; // mod 30's own constant
+}
+static_assert(lm_w64_consistent(), "the leaf wheel's word offsets must be its own numbers");
+
 // For r in [0, 240), a word's wheel indices whose number is at most r past
 // the word's first (240 i): Counter::upto's mask within one word.
 struct W240Table {
@@ -1420,12 +1511,11 @@ inline void prefix_u32(const uint32_t* c, uint32_t* p, uint64_t n) {
 #endif
 #if LMO_VGATHER_SET && defined(LMO_V256_ON)
 // AVX2's packing: for a mask m of 8 lanes, pack[m] lists its lanes, highest
-// first (vpermd's indices); rev[b] is the byte b with its bits reversed;
-// up[o] = W64_DOWN.v[63 - o], the numbers of a word's indices, upward.
+// first (vpermd's indices); rev[b] is the byte b with its bits reversed. The
+// numbers of a word's indices, upward, are LM_W64.up.
 struct Pack8Table {
     uint8_t pack[256][8];
     uint8_t rev[256];
-    uint8_t up[64];
 };
 constexpr Pack8Table make_pack8() {
     Pack8Table t{};
@@ -1436,7 +1526,6 @@ constexpr Pack8Table make_pack8() {
         for (unsigned i = 0; i < 8; ++i) r |= (m >> i & 1) << (7 - i);
         t.rev[m] = static_cast<uint8_t>(r);
     }
-    for (unsigned o = 0; o < 64; ++o) t.up[o] = W64_DOWN.v[63 - o];
     return t;
 }
 inline constexpr Pack8Table PACK8 = make_pack8();
@@ -1609,7 +1698,7 @@ struct NoInitAlloc : std::allocator<T> {
     void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }
 };
 // mu(n) and lpf(n) for the squarefree n <= y coprime to 30, by wheel index
-// (lm[k] for n = wheel_number(k), k < wheel_k(y)): mu(n) min(pi(lpf(n)),
+// (lm[k] for n = lm_number(k), k < lm_k(y)): mu(n) min(pi(lpf(n)),
 // LM_CAP) in 24 bits, 0 for the other n and for n = 1. Every reader wants the
 // n with lpf(n) > p for some p >= 5 (Gourdon runs from N = 625, where p_k >=
 // 5; LMO's leaves start past p_6 = 13), so the multiples of 2, 3 and 5 are
@@ -1668,9 +1757,13 @@ inline __m256i lm_load8(const uint8_t* e) {
 // means one more prime factor past sqrt(y) (n itself, a prime, if none was
 // found: its index counted from pi(lo - 1) on through the block).
 LmTable mu_lpf_table(uint64_t y, const Counter& C, unsigned threads) {
-    LmTable lm(wheel_k(y)); // every entry written by its block below
+    LmTable lm(lm_k(y)); // every entry written by its block below
     const uint64_t sq = isqrt(y), np = C.upto(sq);
-    constexpr uint64_t BLOCK = WHEEL_MOD * 2048;
+    // Whole turns of the leaf wheel, ~61,440 numbers either way: the three
+    // scratch arrays below are BLOCK long and 13 bytes wide per thread, so
+    // the block counts numbers, not turns (2048 turns of 2310 would be 61 MB
+    // a thread).
+    constexpr uint64_t BLOCK = LM_MOD * (61440 / LM_MOD > 0 ? 61440 / LM_MOD : 1);
     const uint64_t nb = (y + 1 + BLOCK - 1) / BLOCK;
     std::atomic<uint64_t> next{0};
     Progress pg("mu/lpf table", next, nb);
@@ -1683,7 +1776,7 @@ LmTable mu_lpf_table(uint64_t y, const Counter& C, unsigned threads) {
             std::fill_n(prod.begin(), len, uint64_t{1});
             std::fill_n(lp.begin(), len, 0u);
             std::fill_n(sg.begin(), len, int8_t{1});
-            for (uint64_t k = WHEEL_PRIMES.size(); k < np; ++k) { // 2, 3 and 5 divide no entry
+            for (uint64_t k = LM_B; k < np; ++k) { // the wheel's own primes divide no entry
                 const uint64_t q = C.p[k], q2 = q * q;
                 for (uint64_t m = (lo + q - 1) / q * q; m < hi; m += q) {
                     const uint64_t i = m - lo;
@@ -1693,19 +1786,21 @@ LmTable mu_lpf_table(uint64_t y, const Counter& C, unsigned threads) {
                 }
                 for (uint64_t m = (lo + q2 - 1) / q2 * q2; m < hi; m += q2) sg[m - lo] = 0;
             }
-            const uint64_t k0 = lo / WHEEL_MOD * WHEEL_SIZE;
-            uint64_t pc = lo ? C.upto(lo - 1) : 3; // pi(n - 1) for the next n (2, 3 and 5 are no entries)
-            const bool small = lo <= sq;           // a block with primes q <= sqrt(y), lp of themselves
-            for (uint64_t t = 0; t < len; t += WHEEL_MOD)
-                for (unsigned j = 0; j < WHEEL_SIZE; ++j) {
-                    const uint64_t i = t + WHEEL_R[j], n = lo + i;
+            const uint64_t k0 = lo / LM_MOD * LM_SIZE;
+            // pi(n - 1) for the next n: the wheel's own LM_B primes are no
+            // entries, so the count starts past them.
+            uint64_t pc = lo ? C.upto(lo - 1) : LM_B;
+            const bool small = lo <= sq; // a block with primes q <= sqrt(y), lp of themselves
+            for (uint64_t t = 0; t < len; t += LM_MOD)
+                for (unsigned j = 0; j < LM_SIZE; ++j) {
+                    const uint64_t i = t + LM_WHEEL.r[j], n = lo + i;
                     if (i >= len) break;
                     if (n > 1 && (!lp[i] || (small && C.p[lp[i] - 1] == n))) ++pc; // n prime
                     int32_t sign = sg[i];
                     const uint64_t l = lp[i] ? lp[i] : pc; // pi(lpf(n))
                     if (prod[i] != n) sign = -sign;
                     // 0 when not squarefree, and for n = 1
-                    lm.set(k0 + t / WHEEL_MOD * WHEEL_SIZE + j,
+                    lm.set(k0 + t / LM_MOD * LM_SIZE + j,
                            n < 2 ? 0 : sign * static_cast<int32_t>(std::min<uint64_t>(l, LM_CAP)));
                 }
         }
@@ -1987,10 +2082,10 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
     if constexpr (!WIDE<T>) if (!d_from) {
         phi = C.tiny(N, c);
         r.ordinary = 1;
-        for (uint64_t k = 1, ke = wheel_k(y); k < ke; ++k) { // n = 7, 11, ... (lpf past 13 only)
+        for (uint64_t k = 1, ke = lm_k(y); k < ke; ++k) { // the table's n past 1 (lpf past 13 only)
             const int32_t e = lm[k];
             if (static_cast<uint64_t>(e < 0 ? -e : e) <= c) continue; // lpf(n) <= p_c
-            const uint64_t n = wheel_number(k), v = C.tiny(N / n, c);
+            const uint64_t n = lm_number(k), v = C.tiny(N / n, c);
             phi += e > 0 ? v : -v;
             ++r.ordinary;
         }
@@ -2066,10 +2161,10 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                         ++nl;
                     }
                 } else {
-                    for (uint64_t k = wheel_k(n_lo - 1), ke = wheel_k(y); k < ke; ++k) { // n in [n_lo, y]
+                    for (uint64_t k = lm_k(n_lo - 1), ke = lm_k(y); k < ke; ++k) { // n in [n_lo, y]
                         const int32_t e = lm[k];
                         if (static_cast<uint64_t>(e < 0 ? -e : e) <= b + 1) continue; // lpf(n) <= q = p_(b+1)
-                        const uint64_t n = wheel_number(k), v = value(nq / n);
+                        const uint64_t n = lm_number(k), v = value(nq / n);
                         sum += e > 0 ? -v : v;
                         ++count;
                     }
@@ -2130,10 +2225,10 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                        (LMO_HYP_WIDE_BITS_SET < 64 && static_cast<uint64_t>(h.np) >> (LMO_HYP_WIDE_BITS_SET % 64) != 0);
             }
         }
-        for (uint64_t k = wheel_k(h.n_min - 1), ke = h.n_max >= h.n_min ? wheel_k(h.n_max) : 0; k < ke; ++k) {
+        for (uint64_t k = lm_k(h.n_min - 1), ke = h.n_max >= h.n_min ? lm_k(h.n_max) : 0; k < ke; ++k) {
             const int32_t e = lm[k];
             if (static_cast<uint64_t>(e < 0 ? -e : e) > h.pi_p) {
-                h.maxv = div64(h.np, wheel_number(k));
+                h.maxv = div64(h.np, lm_number(k));
                 break;
             }
         }
@@ -2291,7 +2386,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
         std::vector<uint64_t> klo(nl);       // the first wheel index with n >= n_min
         for (uint64_t l = 0; l < nl; ++l) {
             tb[l] = tbits.data() + tier[l] * kw;
-            klo[l] = wheel_k(L[l].n_min - 1);
+            klo[l] = lm_k(L[l].n_min - 1);
         }
         // The largest k in [lo, pos) whose bit is set in b, or UINT64_MAX.
         auto prev_bit = [](const uint64_t* b, uint64_t lo, uint64_t pos) {
@@ -2411,7 +2506,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                         const int32_t e = lm[k];
                         if (static_cast<uint64_t>(e < 0 ? -e : e) > qi) {
                             cur[l] = k + 1;
-                            next_v[l] = div64(L[l].np, wheel_number(k));
+                            next_v[l] = div64(L[l].np, lm_number(k));
                             return;
                         }
                     }
@@ -2442,7 +2537,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                     for (uint64_t l = 0; l <= last; ++l) {
                         const HardLevel& h = L[l];
                         const uint64_t top_n = lo0 ? div_cap(h.np, lo0, h.n_max) : h.n_max; // v >= lo0
-                        settle(l, wheel_k(top_n));
+                        settle(l, lm_k(top_n));
                     }
                     for (uint64_t l = 0; l < last; ++l) {
                         const uint64_t q = L[l].p;
@@ -2666,7 +2761,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                 // lowest word's first number, so the words walked must span
                                 // fewer than 2^32.
                                 const uint64_t qi = h.pi_p, n_lo = div_cap(h.np, hi, UINT64_MAX); // lpf(n) > q: pi(lpf(n)) > qi
-                                const uint64_t lo = std::max(klo[l], wheel_k(n_lo)); // n > n_lo
+                                const uint64_t lo = std::max(klo[l], lm_k(n_lo)); // n > n_lo
                                 const uint64_t il = lo >> 6, top = cur[l] - 1;
                                 auto walk = [&](auto narrow, auto base) __attribute__((always_inline)) {
                                     constexpr bool NARROW = decltype(narrow)::value, BASE = NARROW && decltype(base)::value;
@@ -2680,8 +2775,12 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                     // N / p as a double for leaf_bits: one signed conversion below 2^63
                                     const double npd = (!WIDE<T> || !(h.np >> 63)) ? static_cast<double>(static_cast<int64_t>(h.np))
                                                                                    : static_cast<double>(h.np);
-                                    const uint64_t nb0 = BASE ? il * 240 : 0; // a leaf's n: nb0 + its LeafN
-                                    uint64_t gs = 0, nw = wi * 240 - nb0; // word wi's first number, less nb0
+                                    // A word's turn base, (64 wi / LM_SIZE) LM_MOD, and which of the
+                                    // LM_PHASES phases the word falls in: at mod 30 that is wi * 240 and
+                                    // the one phase 0, as it always was.
+                                    const uint64_t nb0 = BASE ? 64 * il / LM_SIZE * LM_MOD : 0; // a leaf's n: nb0 + its LeafN
+                                    uint64_t gs = 0, nw = 64 * wi / LM_SIZE * LM_MOD - nb0;
+                                    unsigned ph = static_cast<unsigned>(wi % LM_PHASES);
                                     // A batch: the leaves' bits, then counted in order.
                                     auto process = [&](auto* bn, const int32_t* be, uint64_t* bv, unsigned nb) __attribute__((always_inline)) {
                                         if constexpr (NARROW && LMO_FPDIV) {
@@ -2732,9 +2831,14 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                         unsigned nb = 0;
                                         const __m512i rev = _mm512_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
                                         const __m512i qv = _mm512_set1_epi32(static_cast<int32_t>(qi));
-                                        __m512i wd[4]; // the numbers of a word's indices, from its top, less its first
-                                        for (unsigned c = 0; c < 4; ++c)
-                                            wd[c] = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(W64_DOWN.v + 16 * c)));
+                                        // The numbers of a word's indices, from its top, less its turn base.
+                                        // One phase (mod 30) hoists the load out of the word loop as before.
+                                        __m512i wd[4];
+                                        auto load_w = [&]() __attribute__((always_inline)) {
+                                            for (unsigned c = 0; c < 4; ++c)
+                                                wd[c] = _mm512_loadu_si512(LM_W64.down[ph] + 16 * c);
+                                        };
+                                        load_w();
                                         for (;;) {
                                             if (w) {
                                                 const __m512i nwv = _mm512_set1_epi32(static_cast<int32_t>(nw));
@@ -2759,7 +2863,9 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                             }
                                             if (end) break;
                                             --wi;
-                                            nw -= 240;
+                                            ph = ph ? ph - 1 : static_cast<unsigned>(LM_PHASES - 1);
+                                            nw -= LM_W64.step[ph];
+                                            if constexpr (LM_PHASES > 1) load_w();
                                             w = b[wi] & (wi == il ? mlo : ~uint64_t{0});
                                         }
     #else
@@ -2772,9 +2878,12 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                         unsigned nb = 0;
                                         const __m256i qv = _mm256_set1_epi32(static_cast<int32_t>(qi)),
                                                       lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-                                        __m256i wu[8]; // the numbers of a word's indices 8 c to 8 c + 7, less its first
-                                        for (unsigned c = 0; c < 8; ++c)
-                                            wu[c] = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(PACK8.up + 8 * c)));
+                                        __m256i wu[8]; // a word's indices 8 c to 8 c + 7, less its turn base
+                                        auto load_w = [&]() __attribute__((always_inline)) {
+                                            for (unsigned c = 0; c < 8; ++c)
+                                                wu[c] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(LM_W64.up[ph] + 8 * c));
+                                        };
+                                        load_w();
                                         for (;;) {
                                             if (w) {
                                                 const __m256i nwv = _mm256_set1_epi32(static_cast<int32_t>(nw));
@@ -2809,7 +2918,9 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                             }
                                             if (end) break;
                                             --wi;
-                                            nw -= 240;
+                                            ph = ph ? ph - 1 : static_cast<unsigned>(LM_PHASES - 1);
+                                            nw -= LM_W64.step[ph];
+                                            if constexpr (LM_PHASES > 1) load_w();
                                             w = b[wi] & (wi == il ? mlo : ~uint64_t{0});
                                         }
     #endif
@@ -2829,7 +2940,8 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                                         break;
                                                     }
                                                     --wi;
-                                                    nw -= 240;
+                                                    ph = ph ? ph - 1 : static_cast<unsigned>(LM_PHASES - 1);
+                                                    nw -= LM_W64.step[ph];
                                                     le -= 3 * 64;
                                                     w = b[wi] & (wi == il ? mlo : ~uint64_t{0});
                                                     continue;
@@ -2837,7 +2949,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                                 const unsigned j = static_cast<unsigned>(__builtin_ctzll(w));
                                                 w &= w - 1;
                                                 const int32_t e = lm_entry(le - 3 * static_cast<std::ptrdiff_t>(j));
-                                                bn[nb] = static_cast<LeafN>(nw + W64_DOWN.v[j]);
+                                                bn[nb] = static_cast<LeafN>(nw + LM_W64.down[ph][j]);
                                                 be[nb] = e;
                                                 nb += static_cast<uint64_t>(e < 0 ? -e : e) > qi;
                                             } while (nb < LEAF_BATCH);
@@ -3170,7 +3282,7 @@ GourdonTerms gourdon_terms(T N, uint64_t y, const Counter& C, const LmTable& lm,
     // past p_k, n = 1 included (LMO's ordinary leaves, at k).
     t0 = std::chrono::steady_clock::now();
     {
-        const uint64_t K = g.k, ky = lm.size(); // p_k >= 5: N >= GOURDON_MIN
+        const uint64_t K = g.k, ky = lm.size(); // p_k >= p_(LM_B): N >= GOURDON_MIN
         const uint64_t blocks = std::max<uint64_t>(1, std::min<uint64_t>(y / 4096, uint64_t{threads} * 16));
         std::atomic<uint64_t> next{0};
         Progress pg("Phi0", next, blocks);
@@ -3180,12 +3292,12 @@ GourdonTerms gourdon_terms(T N, uint64_t y, const Counter& C, const LmTable& lm,
         auto work = [&](unsigned w) {
             T s = 0;
             for (uint64_t bk; (bk = next.fetch_add(1, std::memory_order_relaxed)) < blocks;) {
-                // n = wheel_number(k): lm leaves out the n with a factor 2, 3 or 5 <= p_k.
+                // n = lm_number(k): lm leaves out the n with a factor <= p_k.
                 const uint64_t from = std::max<uint64_t>(1, ky * bk / blocks), to = ky * (bk + 1) / blocks;
                 for (uint64_t k = from; k < to; ++k) {
                     const int32_t e = lm[k];
                     if (static_cast<uint64_t>(e < 0 ? -e : e) <= K) continue; // lpf(n) <= p_k
-                    const uint64_t n = wheel_number(k);
+                    const uint64_t n = lm_number(k);
                     T v;
                     if constexpr (WIDE<T>)
                         v = n > nhi ? T(phi_k(C, div64(N, n), K)) : phi_k(C, N / n, K);
@@ -3761,9 +3873,11 @@ void usage(const char* prog) {
                  prog);
 }
 
-// Below this, the default (Gourdon) falls back to LMO. 5^4: from it on k =
-// pi(N^(1/4)) >= 3, so Phi0's n have no factor 2, 3 or 5 (mu_lpf_table).
-constexpr uint64_t GOURDON_MIN = 625;
+// Below this, the default (Gourdon) falls back to LMO: p_(LM_B)^4, from which
+// k = pi(N^(1/4)) >= LM_B, so Phi0's n have none of the leaf wheel's primes
+// as a factor and mu_lpf_table need not keep them. 625 at mod 30 (k >= 3, no
+// factor 2, 3 or 5), 14641 at mod 2310 (k >= 5, none up to 11).
+constexpr uint64_t GOURDON_MIN = LM_PRIME * LM_PRIME * LM_PRIME * LM_PRIME;
 
 double seconds_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

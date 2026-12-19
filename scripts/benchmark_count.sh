@@ -5,6 +5,10 @@
 # machine's identity above it (scripts/machine_info.sh), the same layout as
 # benchmark.sh's eratostenes-vs-primesieve table.
 #
+# Each run's peak resident memory is sampled as it goes (run_mem in
+# scripts/lib.sh) and reported next to its time: for counting past 1e25 the
+# RAM per node is the binding constraint, not the cores.
+#
 # Every pair is cross-checked: count's pi(N) must equal primecount's, or the
 # script stops. Works on Linux and on Windows (MSYS2 UCRT64, count.exe and
 # the mingw-w64-ucrt-x86_64-primecount package).
@@ -69,26 +73,28 @@ if (( WARMUP > 0 )); then
 fi
 clock_start
 
-run_count() { # n -> sets t_c, pi_c
+run_count() { # n -> sets t_c, pi_c, m_c
     local out
-    out=$("$BIN" "$1" -t "$THREADS" "${EXTRA[@]}" 2>&1 | tr -d '\r') || { echo "$out" >&2; exit 1; }
+    run_mem "$BIN" "$1" -t "$THREADS" "${EXTRA[@]}" || { echo "$RUN_OUT" >&2; exit 1; }
+    out=$RUN_OUT; m_c=$PEAK_KB
     t_c=$(echo "$out" | sed -nE 's/.*total: *([0-9.]+)s.*/\1/p')
     pi_c=$(echo "$out" | tail -1)
     [ -n "$t_c" ] || { echo "n=$1: no time in count's output:" >&2; echo "$out" >&2; exit 1; }
 }
-run_pc() { # n -> sets t_p, pi_p
+run_pc() { # n -> sets t_p, pi_p, m_p
     local out
-    out=$(primecount "$1" -t "$THREADS" --time 2>&1 | tr -d '\r') || { echo "$out" >&2; exit 1; }
+    run_mem primecount "$1" -t "$THREADS" --time || { echo "$RUN_OUT" >&2; exit 1; }
+    out=$RUN_OUT; m_p=$PEAK_KB
     t_p=$(echo "$out" | sed -nE 's/^Seconds: *([0-9.]+).*$/\1/p')
     pi_p=$(echo "$out" | grep -oE '^[0-9]+$' | head -1 || true)
     [ -n "$t_p" ] || { echo "n=$1: no time in primecount's output:" >&2; echo "$out" >&2; exit 1; }
 }
 
-declare -A COUNT_TIME PC_TIME
+declare -A COUNT_TIME PC_TIME COUNT_MEM PC_MEM
 for i in "${!NS[@]}"; do
     n="${NS[$i]}"
     d="${DEC[$i]}"
-    times_c=() times_p=()
+    times_c=() times_p=() mems_c=() mems_p=()
     for ((r = 1; r <= REPS; r++)); do
         if (( r % 2 )); then run_count "$d"; run_pc "$d"
         else run_pc "$d"; run_count "$d"; fi
@@ -97,25 +103,30 @@ for i in "${!NS[@]}"; do
             exit 1
         fi
         times_c+=("$t_c"); times_p+=("$t_p")
-        echo "  n=$n rep=$r count=${t_c}s primecount=${t_p}s pi=$pi_c [ok]" >&2
+        mems_c+=("$m_c"); mems_p+=("$m_p")
+        echo "  n=$n rep=$r count=${t_c}s/$(mem_fmt "$m_c") primecount=${t_p}s/$(mem_fmt "$m_p") pi=$pi_c [ok]" >&2
     done
     COUNT_TIME["$n"]=$(mean_of 3 "${times_c[@]}")
     PC_TIME["$n"]=$(mean_of 3 "${times_p[@]}")
+    COUNT_MEM["$n"]=$(max_of "${mems_c[@]}")
+    PC_MEM["$n"]=$(max_of "${mems_p[@]}")
 done
 
 clock_stop
-note="mean of $REPS, pairs interleaved; $CLOCK"
+note="mean of $REPS, pairs interleaved; RAM: peak resident, largest of the $REPS; $CLOCK"
 [ -n "${COUNT_ARGS:-}" ] && note="count $COUNT_ARGS; $note"
 echo >&2
 MACHINE_REF=primecount bash scripts/machine_info.sh "$THREADS" "$note"
 echo
-echo "| N | count | primecount | ratio |"
-printf "|---|---:|---:|---:|\n"
+echo "| N | count | primecount | ratio | count RAM | primecount RAM | RAM ratio |"
+printf "|---|---:|---:|---:|---:|---:|---:|\n"
 for n in "${NS[@]}"; do
     tc="${COUNT_TIME[$n]}"
     tp="${PC_TIME[$n]}"
     # Two decimals, as in benchmark.sh; N/A when primecount's time rounds to
     # 0.000 s (small N), where a ratio means nothing.
     ratio=$(awk -v a="$tc" -v b="$tp" 'BEGIN{if (b > 0) printf "%.2fx", a/b; else printf "N/A"}')
-    printf "| %s | %ss | %ss | %s |\n" "$n" "$tc" "$tp" "$ratio"
+    printf "| %s | %ss | %ss | %s | %s | %s | %s |\n" "$n" "$tc" "$tp" "$ratio" \
+        "$(mem_fmt "${COUNT_MEM[$n]}")" "$(mem_fmt "${PC_MEM[$n]}")" \
+        "$(mem_ratio "${COUNT_MEM[$n]}" "${PC_MEM[$n]}")"
 done

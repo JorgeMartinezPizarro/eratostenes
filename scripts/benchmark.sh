@@ -13,6 +13,9 @@
 #      project recommends running with, so that's what gets benchmarked. Set
 #      SEGMENT to force a specific width instead.
 #
+# Each run's peak resident memory is sampled as it goes (run_mem in
+# scripts/lib.sh) and reported next to its time.
+#
 # Usage: ./scripts/benchmark.sh
 # Env overrides:
 #   THREADS  thread count for both programs (default: nproc -- an
@@ -71,11 +74,12 @@ warm_up "$BIN" "$THREADS" "$WARMUP"
 clock_start
 
 
-run_era() { # n expected -> sets t_e
+run_era() { # n expected -> sets t_e, m_e
     local out count_e
     seg_args=()
     [ -n "$SEGMENT" ] && seg_args=(-s "$SEGMENT")
-    out=$("$BIN" "$1" -t "$THREADS" "${seg_args[@]}" 2>&1) || { echo "$out" >&2; exit 1; }
+    run_mem "$BIN" "$1" -t "$THREADS" "${seg_args[@]}" || { echo "$RUN_OUT" >&2; exit 1; }
+    out=$RUN_OUT; m_e=$PEAK_KB
     t_e=$(echo "$out" | sed -nE 's/.*total: *([0-9.]+)s.*/\1/p')
     count_e=$(echo "$out" | sed -nE 's/.*Done\. ([0-9,]+) primes.*/\1/p' | tr -d ',')
     if [ "$count_e" != "$2" ]; then
@@ -83,9 +87,10 @@ run_era() { # n expected -> sets t_e
         exit 1
     fi
 }
-run_ps() { # n expected -> sets t_p
+run_ps() { # n expected -> sets t_p, m_p
     local out count_p
-    out=$(primesieve "$1" --count -t "$THREADS" --time -q 2>&1) || { echo "$out" >&2; exit 1; }
+    run_mem primesieve "$1" --count -t "$THREADS" --time -q || { echo "$RUN_OUT" >&2; exit 1; }
+    out=$RUN_OUT; m_p=$PEAK_KB
     t_p=$(echo "$out" | sed -nE 's/^Seconds: *([0-9.]+)$/\1/p')
     count_p=$(echo "$out" | grep -oE '^[0-9]+$' | head -1 || true)
     if [ "$count_p" != "$2" ]; then
@@ -94,28 +99,32 @@ run_ps() { # n expected -> sets t_p
     fi
 }
 
-declare -A ERATO_TIME PRIMESIEVE_TIME
+declare -A ERATO_TIME PRIMESIEVE_TIME ERATO_MEM PRIMESIEVE_MEM
 
 for i in "${!NS[@]}"; do
     n="${NS[$i]}"
     expected="${EXPECTED[$i]}"
-    times_e=() times_p=()
+    times_e=() times_p=() mems_e=() mems_p=()
     for ((r = 1; r <= REPS; r++)); do
         if (( r % 2 )); then run_era "$n" "$expected"; run_ps "$n" "$expected"
         else run_ps "$n" "$expected"; run_era "$n" "$expected"; fi
         times_e+=("$t_e"); times_p+=("$t_p")
-        echo "  n=$n rep=$r eratostenes=${t_e}s primesieve=${t_p}s [ok]" >&2
+        mems_e+=("$m_e"); mems_p+=("$m_p")
+        echo "  n=$n rep=$r eratostenes=${t_e}s/$(mem_fmt "$m_e") primesieve=${t_p}s/$(mem_fmt "$m_p") [ok]" >&2
     done
     ERATO_TIME["$n"]=$(mean_of 3 "${times_e[@]}")
     PRIMESIEVE_TIME["$n"]=$(mean_of 3 "${times_p[@]}")
+    ERATO_MEM["$n"]=$(max_of "${mems_e[@]}")
+    PRIMESIEVE_MEM["$n"]=$(max_of "${mems_p[@]}")
 done
 
 clock_stop
 echo >&2
-bash scripts/machine_info.sh "$THREADS" "mean of $REPS, pairs interleaved; $CLOCK"
+bash scripts/machine_info.sh "$THREADS" \
+    "mean of $REPS, pairs interleaved; RAM: peak resident, largest of the $REPS; $CLOCK"
 echo
-echo "| N | eratostenes | primesieve | ratio |"
-printf "|---|---:|---:|---:|\n"
+echo "| N | eratostenes | primesieve | ratio | eratostenes RAM | primesieve RAM | RAM ratio |"
+printf "|---|---:|---:|---:|---:|---:|---:|\n"
 for n in "${NS[@]}"; do
     te="${ERATO_TIME[$n]}"
     tp="${PRIMESIEVE_TIME[$n]}"
@@ -123,5 +132,7 @@ for n in "${NS[@]}"; do
     # few-percent win under primesieve (e.g. 0.97 -> "1.0x" reads as a tie).
     # Two decimals keeps that visible as "0.97x" instead.
     ratio=$(awk -v a="$te" -v b="$tp" 'BEGIN{printf "%.2f", a/b}')
-    printf "| %s | %ss | %ss | %sx |\n" "$n" "$te" "$tp" "$ratio"
+    printf "| %s | %ss | %ss | %sx | %s | %s | %s |\n" "$n" "$te" "$tp" "$ratio" \
+        "$(mem_fmt "${ERATO_MEM[$n]}")" "$(mem_fmt "${PRIMESIEVE_MEM[$n]}")" \
+        "$(mem_ratio "${ERATO_MEM[$n]}" "${PRIMESIEVE_MEM[$n]}")"
 done
