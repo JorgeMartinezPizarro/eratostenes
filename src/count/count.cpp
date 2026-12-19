@@ -792,10 +792,24 @@ struct PiWindow {
         total = c;
     }
 };
-// Words per window: 2^24 (4e9 numbers, 160 MiB), more when the base sieve's
-// windows (base_window_bytes, up to 32 MiB at 1e30) would leave a thread
-// without a part. PI_WINDOW_WORDS_SET (a multiple of PI_BLOCK) fixes it, for
-// tests with many windows at small N.
+// Words per window: 2^22 (1e9 numbers, 40 MiB a buffer and there are two),
+// more when the base sieve's windows (base_window_bytes, up to 32 MiB at
+// 1e30) would leave a thread without a part. PI_WINDOW_WORDS_SET (a multiple
+// of PI_BLOCK) fixes it, for tests with many windows at small N.
+//
+// A window has to be big enough for the two overlaps it exists to hide: the
+// `threads` threads that sieve one fill (par, below) and the worker filling
+// window k + 1 behind the others consuming window k's segments. Both are met
+// far below 2^22, which still holds 8,192 segments of AC_SEG_WORDS, so what
+// sets the floor is the other side. The two buffers cost the same whatever N
+// is, and at the old 2^24 they came to 320 MiB -- 80% of the 400 MiB that
+// the whole range past the index amounts to at 1e20, where it is not
+// streaming anything, just holding the range in two pieces. At 2^22 the peak
+// at 1e20 falls from 778.0 to 545.1 MiB for the same 53.5 s, and 2^21 takes
+// nothing more, because by then the windows are no longer the peak's largest
+// term. Lower is also where many windows would eventually cost: par passes
+// the floor at 1e26 (20 threads) or 1e27 (12) and grows the window again by
+// itself, which is the same place more fills would start to be felt.
 #ifndef PI_WINDOW_WORDS_SET
 #define PI_WINDOW_WORDS_SET 0
 #endif
@@ -810,7 +824,7 @@ static_assert(PI_WINDOW_WORDS_SET % PI_BLOCK == 0, "a window holds whole blocks"
 inline uint64_t pi_window_words(const Counter& C, unsigned threads) {
     if (PI_WINDOW_WORDS_SET) return PI_WINDOW_WORDS_SET;
     const uint64_t par = 2 * uint64_t{std::max(1u, threads)} * base_window_bytes(C.top) / 8;
-    return std::max<uint64_t>(uint64_t{1} << 24, (par + PI_BLOCK - 1) / PI_BLOCK * PI_BLOCK);
+    return std::max<uint64_t>(uint64_t{1} << 22, (par + PI_BLOCK - 1) / PI_BLOCK * PI_BLOCK);
 }
 // The first word past the index's whole words, and the bitmap primes before
 // it: where the windows start (its last word, partial, is sieved again).

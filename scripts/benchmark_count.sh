@@ -16,10 +16,14 @@
 # Usage: bash scripts/benchmark_count.sh   (or: make benchmark-count)
 #   NS="1e16 1e17" REPS=3 make benchmark-count
 # Env overrides:
-#   NS          space-separated N list, integers or 1eX (default: "1e15 1e16
-#               1e17 1e18 1e19 1e20"). On the tower (i5-11400F, 12 threads)
-#               1e18 costs ~7 s for count and ~4 s for primecount 9.1 per
-#               pair, 1e20 about 52 s and 44 s.
+#   NS          space-separated N list, integers or 1eX (default: "1e17 1e18
+#               1e19 1e20 1e21"). It starts at 1e17 because below it the runs
+#               are too short for the memory sampler to take its five samples,
+#               so the RAM columns only say `?`, and it reaches 1e21 because
+#               that is where the mu/lpf table becomes the larger half of the
+#               peak. On the tower (i5-11400F, 12 threads, native) 1e18 costs
+#               ~4 s for count and ~5 s for primecount 9.1 per pair, 1e20
+#               about 70 s and 79 s.
 #   REPS        runs per program and N, as interleaved pairs alternating which
 #               one goes first (count/primecount, primecount/count, ...); the
 #               table shows each one's mean (default: 1). See benchmark.sh for
@@ -44,7 +48,7 @@ case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) BIN=./count.exe ;; esac
 THREADS="${THREADS:-$(nproc)}"
 REPS="${REPS:-1}"
 WARMUP="${WARMUP:-30}"
-read -ra NS <<< "${NS:-1e15 1e16 1e17 1e18 1e19 1e20}"
+read -ra NS <<< "${NS:-1e17 1e18 1e19 1e20 1e21}"
 read -ra EXTRA <<< "${COUNT_ARGS:-}"
 
 source scripts/lib.sh # to_dec, mean_of, clock_start/stop, table_start/add/finish

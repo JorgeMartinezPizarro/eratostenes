@@ -62,6 +62,14 @@ Intel Core i5-13500 (Raptor Lake, 2023), 64 GB. 20 threads (2 per core); L1d 544
 | 1e17 | 4.543s | 5.372s | 0.85x |
 | 1e18 | 5.990s | 7.172s | 0.84x |
 
+| N | count | primecount | ratio | count RAM | primecount RAM | RAM ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| 1e17 | 0.674s | 0.738s | 0.91x | 69.3 MiB | 101.2 MiB | 0.68x |
+| 1e18 | 2.500s | 2.698s | 0.93x | 144.9 MiB | 176.9 MiB | 0.82x |
+| 1e19 | 10.181s | 11.239s | 0.91x | 282.0 MiB | 281.5 MiB | 1.00x |
+| 1e20 | 40.447s | 44.011s | 0.92x | 745.0 MiB | 546.2 MiB | 1.36x |
+| 1e21 | 164.060s | 171.232s | 0.96x | 1.24 GiB | 1.20 GiB | 1.04x |
+
 ## Intel Core i5-1235U
 
 Intel Core i5-1235U (Alder Lake, 2022), 8 GB. 12 threads (2 per core); L1d 352 KiB (10 instances); L2 6.5 MiB (4 instances); L3 12 MiB. Ubuntu.
@@ -104,12 +112,11 @@ Intel Core i5-11400F (Rocket Lake, 2021), 32 GB. 12 threads (2 per core); L1d 28
 
 | N | count | primecount | ratio | count RAM | primecount RAM | RAM ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| 1e15 | 0.104s | 0.107s | 0.97x | ? | ? | N/A |
-| 1e16 | 0.304s | 0.370s | 0.82x | 26.2 MiB | 20.8 MiB | 1.26x |
-| 1e17 | 1.171s | 1.301s | 0.90x | 50.9 MiB | 44.7 MiB | 1.14x |
-| 1e18 | 3.683s | 4.807s | 0.77x | 111.0 MiB | 69.6 MiB | 1.60x |
-| 1e19 | 14.198s | 18.755s | 0.76x | 267.2 MiB | 162.6 MiB | 1.64x |
-| 1e20 | 70.383s | 79.321s | 0.89x | 716.0 MiB | 403.7 MiB | 1.77x |
+| 1e17 | 1.059s | 1.298s | 0.82x | 50.7 MiB | 36.9 MiB | 1.37x |
+| 1e18 | 3.934s | 4.756s | 0.83x | 110.9 MiB | 71.9 MiB | 1.54x |
+| 1e19 | 14.812s | 19.514s | 0.76x | 267.4 MiB | 164.7 MiB | 1.62x |
+| 1e20 | 62.327s | 82.069s | 0.76x | 715.5 MiB | 401.4 MiB | 1.78x |
+| 1e21 | 238.888s | 297.829s | 0.80x | 1.22 GiB | 1.04 GiB | 1.17x |
 
 ## Intel Core i7-4770HQ
 

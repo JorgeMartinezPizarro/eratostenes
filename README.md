@@ -53,7 +53,7 @@ make test-count       # count term by term across 8 builds of it, its large-N
                       # paths forced at small N, against primecount
 make benchmark        # sieve to N and count, against primesieve, N = 1e10..1e13
 make benchmark-tails  # the same on the last 1e11 numbers below 1e13..1e18
-make benchmark-count  # count (pi(N) by Gourdon, no sieving) against primecount, 1e15..1e20
+make benchmark-count  # count (pi(N) by Gourdon, no sieving) against primecount, 1e17..1e21
 ```
 
 ## <img src="https://cdn.simpleicons.org/docker" width="26" height="26" align="absmiddle"> Docker
