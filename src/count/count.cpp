@@ -804,10 +804,14 @@ struct PiWindow {
 // sets the floor is the other side. The two buffers cost the same whatever N
 // is, and at the old 2^24 they came to 320 MiB -- 80% of the 400 MiB that
 // the whole range past the index amounts to at 1e20, where it is not
-// streaming anything, just holding the range in two pieces. At 2^22 the peak
-// at 1e20 falls from 778.0 to 545.1 MiB for the same 53.5 s, and 2^21 takes
-// nothing more, because by then the windows are no longer the peak's largest
-// term. Lower is also where many windows would eventually cost: par passes
+// streaming anything, just holding the range in two pieces. Measured ABBA at
+// 1e20 on the 4770HQ, pi right in all four: 733 and 733 MiB at 2^24 against
+// 499 and 482 at 2^22, for 188, 188, 189 and 188 s -- a third off the peak
+// for no time at all. The two wide runs agree exactly and the two narrow
+// ones do not, which is the point: the peak stops being a fixed allocation
+// and starts being whatever phase happens to hold the most, and that is also
+// why 2^21 took nothing more. Lower is also where many windows would
+// eventually cost: par passes
 // the floor at 1e26 (20 threads) or 1e27 (12) and grows the window again by
 // itself, which is the same place more fills would start to be felt.
 #ifndef PI_WINDOW_WORDS_SET

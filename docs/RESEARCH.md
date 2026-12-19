@@ -3588,7 +3588,7 @@ per-kernel wheel (the layout would differ by kernel, for 4.5% of RAM) or the AVX
 to rebuild its offsets instead of loading them. Unmeasured: the server, whose walk is AVX-512
 like the dev PC's, so it is expected to gain and was not the question.
 
-### Where count's memory is, by N, and the index windows' 2^24 floor (open, 2026-12-19)
+### Where count's memory is, by N, and the index windows' floor, 2^24 -> 2^22 (kept, 2026-12-19)
 
 ERA_MEM=1 on the dev PC, 12 threads, the mod-2310 wheel. Every structure scales with y except
 the index windows and the count index, which are flat, so the picture turns over between the two:
@@ -3628,9 +3628,30 @@ with N is not explained here.
 
 Worth it for the mid range on its own terms: 545.1 MiB at 1e20 is within 1 MiB of primecount's
 546.1 on the server, i.e. the 1.44x of the BENCHMARK table becomes 1.00x. It is not a lever for
-the target sizes -- 320 MiB is 0.7% of 1e25's 46.3 GiB -- and the floor's own reason is not
-documented, so what the floor should be (2^22 was the knee of an earlier sweep; 2^21 gave nothing
-more) wants deciding before it moves.
+the target sizes -- 320 MiB is 0.7% of 1e25's 46.3 GiB.
+
+Lowered to 2^22 the same day, once the floor's reason was looked for and found not to exist. What
+a window has to be big enough for is the two overlaps it is there to hide: the `threads` threads
+that sieve one fill (par) and the worker filling window k + 1 keeping ahead of the others
+consuming window k's segments. Neither binds anywhere near 2^24 -- a window of 2^22 words still
+holds 8,192 segments of AC_SEG_WORDS, and par is 0.4M words at 1e20 -- so what the old floor was
+doing was holding 320 MiB of buffer over a range that comes to 400 MiB at 1e20, which is not
+streaming a range, it is keeping it in two pieces. Measured again at the narrow entry width, ABBA
+at 1e20 on the 4770HQ (8 threads), pi right in all four runs:
+
+| floor | peak | wall |
+| --- | ---: | ---: |
+| 2^24 | 733 MiB, 733 MiB | 188 s, 189 s |
+| 2^22 | **499 MiB, 482 MiB** | 188 s, 188 s |
+
+A third of the peak for no time. The two wide runs agree to the MiB and the two narrow ones differ
+by 17, and that difference is the result itself: the peak stops being a fixed allocation and
+becomes whichever phase happens to hold the most, which is also why 2^21 took nothing further.
+Where many windows would eventually cost is where the floor stops applying anyway, par passing it
+at 1e26 on 20 threads and 1e27 on 12. test_count.sh passes at the new floor on the seven variants
+that machine builds over ten cases, `small` among them, which lowers the window threshold to 480
+numbers so the windowed path runs at small N; on that machine primecount's y did not match
+count's, so the terms were checked across variants and not against primecount.
 
 Done next, for the sizes that matter: the entries' width, which is the entry below. Still
 unexamined: A + C's primes and the reciprocals, 17.5% together at 1e21 and growing with y.
