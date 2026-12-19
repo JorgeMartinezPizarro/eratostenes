@@ -1706,39 +1706,64 @@ struct NoInitAlloc : std::allocator<T> {
 // pi(lpf(n)) with pi(p) of its level, p < N^(1/4): below LM_CAP up to 2^104
 // (pi(6.8e7) ~ 4e6), so the cap never decides (phi_lmo checks it).
 // LM_CAP_SET lowers the cap, to test it.
+//
+// How wide an entry is follows from that same argument. A reader only ever
+// has to tell pi(lpf(n)) from pi(p) of its level, and every level's p is
+// below N^(1/4), so the width only has to resolve pi(N^(1/4)): 1.3e5 at 1e25,
+// 2.3e5 at 1e26, 3.9e6 at COUNT_MAX. At LM_BITS 24 one layout serves every N
+// up to 2^104. At 20 it serves N below ~3.5e27, for 2.5 bytes an entry
+// instead of 3 -- a sixth off a table that is 58% of the peak at 1e25, so
+// -9.7% of it -- and past that the level guard throws rather than let the cap
+// decide, so the narrow build cannot answer wrongly, only refuse.
+//
+// Below 24 an entry no longer fits a byte stride, so the table splits in two
+// planes: the low 16 bits of every entry, then a nibble each. That is ten
+// vector operations to unpack where three bytes took four, and it costs D
+// +1.23% instructions for +0.77% cycles at 1e21 on the dev PC -- less than
+// the instructions suggest, because the smaller table also takes 1.19% fewer
+// L1d misses on a walk that reads all of it. 20 is the default: the trade is
+// a tenth of the peak up top against four thousandths of the run.
+#ifndef LM_BITS_SET
+#define LM_BITS_SET 20
+#endif
+static_assert(LM_BITS_SET == 20 || LM_BITS_SET == 24, "an entry is 20 or 24 bits");
+constexpr unsigned LM_BITS = LM_BITS_SET;
 #ifndef LM_CAP_SET
 #define LM_CAP_SET ((1 << 23) - 1)
 #endif
-static_assert(LM_CAP_SET >= 16 && LM_CAP_SET <= (1 << 23) - 1, "24-bit entries");
-constexpr int32_t LM_CAP = LM_CAP_SET;
+static_assert(LM_CAP_SET >= 16 && LM_CAP_SET <= (1 << 23) - 1, "at most 24-bit entries");
+// The cap is the largest magnitude the chosen width holds.
+constexpr int32_t LM_CAP = std::min<int32_t>(LM_CAP_SET, (int32_t{1} << (LM_BITS - 1)) - 1);
 inline int32_t lm_entry(const uint8_t* e) {
     uint32_t w;
     std::memcpy(&w, e, 4);
     return static_cast<int32_t>(w << 8) >> 8;
 }
-struct LmTable {
-    static constexpr uint64_t PAD = 256; // whole vector loads up to 64 entries past the end
-    std::vector<uint8_t, NoInitAlloc<uint8_t>> b;
-    uint64_t n = 0;
-    explicit LmTable(uint64_t count) : b(3 * count + PAD), n(count) { std::memset(b.data() + 3 * count, 0, PAD); }
-    uint64_t size() const { return n; }
-    uint64_t bytes() const { return b.capacity(); }
-    const uint8_t* data() const { return b.data(); } // entry k at 3 k
-    int32_t operator[](uint64_t k) const { return lm_entry(b.data() + 3 * k); }
-    void set(uint64_t k, int32_t v) {
-        const uint32_t u = static_cast<uint32_t>(v);
-        std::memcpy(b.data() + 3 * k, &u, 3); // little-endian: its low 3 bytes
-    }
-};
-// 16 (AVX-512) or 8 (AVX2) entries from e on, as 32-bit lanes: each 128-bit
-// lane gathers its 4 entries' 12 bytes, spreads them to 4 bytes each, and
-// shifts the sign in from bit 23. Reads 64 or 32 bytes (LmTable::PAD).
+// 16 (AVX-512) or 8 (AVX2) entries from e on, as 32-bit lanes.
+//
+// Three bytes an entry: each 128-bit lane gathers its 4 entries' 12 bytes,
+// spreads them to 4 bytes each, and shifts the sign in from bit 23.
+// Two planes: the low halves widen straight into the lanes, and the nibbles
+// arrive a byte per two entries, so each byte is doubled and the odd lanes
+// shift their nibble down. Either way it reads at most 64 or 32 bytes past
+// the entry (LmTable::PAD), and the sign comes in from bit LM_BITS - 1.
 #if defined(LMO_VPOPCNT_ON)
 inline __m512i lm_load16(const uint8_t* e) {
     const __m512i d = _mm512_permutexvar_epi32(_mm512_setr_epi32(0, 1, 2, 0, 3, 4, 5, 0, 6, 7, 8, 0, 9, 10, 11, 0),
                                                _mm512_loadu_si512(e));
     const __m512i v = _mm512_shuffle_epi8(d, _mm512_set4_epi32(0x0F0B0A09, 0x0F080706, 0x0F050403, 0x0F020100));
     return _mm512_srai_epi32(_mm512_slli_epi32(v, 8), 8);
+}
+inline __m512i lm_load16_split(const uint8_t* lo, const uint8_t* hi) {
+    const __m512i l = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(lo)));
+    const __m128i hd = _mm_shuffle_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(hi)),
+                                        _mm_setr_epi8(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7));
+    const __m512i nb = _mm512_and_si512(
+        _mm512_srlv_epi32(_mm512_cvtepu8_epi32(hd),
+                          _mm512_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4)),
+        _mm512_set1_epi32(0xF));
+    const __m512i v = _mm512_or_si512(l, _mm512_slli_epi32(nb, 16));
+    return _mm512_srai_epi32(_mm512_slli_epi32(v, 32 - LM_BITS), 32 - LM_BITS);
 }
 #endif
 #if defined(LMO_V256_ON)
@@ -1749,7 +1774,83 @@ inline __m256i lm_load8(const uint8_t* e) {
                                                                0x0F050403, 0x0F080706, 0x0F0B0A09));
     return _mm256_srai_epi32(_mm256_slli_epi32(v, 8), 8);
 }
+inline __m256i lm_load8_split(const uint8_t* lo, const uint8_t* hi) {
+    const __m256i l = _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(lo)));
+    uint32_t h4;
+    std::memcpy(&h4, hi, 4);
+    const __m128i hd = _mm_shuffle_epi8(_mm_cvtsi32_si128(static_cast<int>(h4)),
+                                        _mm_setr_epi8(0, 0, 1, 1, 2, 2, 3, 3, -1, -1, -1, -1, -1, -1, -1, -1));
+    const __m256i nb = _mm256_and_si256(
+        _mm256_srlv_epi32(_mm256_cvtepu8_epi32(hd), _mm256_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4)),
+        _mm256_set1_epi32(0xF));
+    const __m256i v = _mm256_or_si256(l, _mm256_slli_epi32(nb, 16));
+    return _mm256_srai_epi32(_mm256_slli_epi32(v, 32 - LM_BITS), 32 - LM_BITS);
+}
 #endif
+struct LmTable {
+    static constexpr uint64_t PAD = 256;        // whole vector loads up to 64 entries past the end
+    static constexpr bool SPLIT = LM_BITS < 24; // two planes rather than a byte stride
+    static constexpr std::ptrdiff_t STRIDE = 3; // unsplit: bytes from one entry to the next
+    std::vector<uint8_t, NoInitAlloc<uint8_t>> b;
+    uint64_t n = 0;
+    static uint64_t alloc_bytes(uint64_t count) {
+        return SPLIT ? 2 * count + PAD + (count + 1) / 2 + PAD : STRIDE * count + PAD;
+    }
+    explicit LmTable(uint64_t count) : b(alloc_bytes(count)), n(count) {
+        if constexpr (SPLIT) {
+            std::memset(b.data() + 2 * count, 0, PAD);
+            std::memset(b.data() + hi_off() + (count + 1) / 2, 0, PAD);
+        } else {
+            std::memset(b.data() + STRIDE * count, 0, PAD);
+        }
+    }
+    uint64_t size() const { return n; }
+    uint64_t bytes() const { return b.capacity(); }
+    uint64_t hi_off() const { return 2 * n + PAD; } // where the nibble plane starts
+    uint64_t lo_bytes() const { return SPLIT ? 2 * n : static_cast<uint64_t>(STRIDE) * n; }
+    uint64_t hi_bytes() const { return SPLIT ? (n + 1) / 2 : 0; }
+    // The planes, or the one. The walks take a pointer once per word and step
+    // from there, so the layout lives here and nowhere else.
+    const uint8_t* at(uint64_t k) const { return b.data() + STRIDE * k; } // unsplit only
+    const uint8_t* lo() const { return b.data(); }                        // entry k's low half at 2 k
+    const uint8_t* hi() const { return b.data() + hi_off(); }             // its nibble in byte k / 2
+    int32_t operator[](uint64_t k) const {
+        if constexpr (SPLIT) {
+            uint16_t l;
+            std::memcpy(&l, lo() + 2 * k, 2);
+            const uint32_t v = l | (uint32_t{hi()[k >> 1]} >> ((k & 1) << 2) & 0xF) << 16;
+            return static_cast<int32_t>(v << (32 - LM_BITS)) >> (32 - LM_BITS);
+        } else {
+            return lm_entry(at(k));
+        }
+    }
+#if defined(LMO_VPOPCNT_ON)
+    __m512i vec16(uint64_t k) const { // k a multiple of 16, so the nibbles start on a byte
+        if constexpr (SPLIT) return lm_load16_split(lo() + 2 * k, hi() + (k >> 1));
+        else return lm_load16(at(k));
+    }
+#endif
+#if defined(LMO_V256_ON)
+    __m256i vec8(uint64_t k) const { // k a multiple of 8
+        if constexpr (SPLIT) return lm_load8_split(lo() + 2 * k, hi() + (k >> 1));
+        else return lm_load8(at(k));
+    }
+#endif
+    // Split, a byte holds two entries, so the even one writes it and the odd
+    // one adds to it: the builder fills whole even-aligned blocks in order, so
+    // no byte is shared between threads and none is read before it is written.
+    void set(uint64_t k, int32_t v) {
+        const uint32_t u = static_cast<uint32_t>(v);
+        if constexpr (SPLIT) {
+            std::memcpy(b.data() + 2 * k, &u, 2); // little-endian: the entry's low 2 bytes
+            uint8_t& h = b[hi_off() + (k >> 1)];
+            if (k & 1) h = static_cast<uint8_t>(h | (u >> 16 & 0xF) << 4);
+            else h = static_cast<uint8_t>(u >> 16 & 0xF);
+        } else {
+            std::memcpy(b.data() + STRIDE * k, &u, 3); // little-endian: its low 3 bytes
+        }
+    }
+};
 
 // Built in blocks of whole turns of 30 on `threads` threads: in each block
 // the primes from 7 up to sqrt(y) leave, per n, the index of its smallest
@@ -2193,7 +2294,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
         // A leaf's n has lpf(n) > p, so p < n <= N / p^3 and p^4 < N: no
         // level from N^(1/4) on has one, nor the hyperbola's (H >= p >= U).
         if (static_cast<u128>(h.p) * h.p * h.p * h.p >= static_cast<u128>(N)) break;
-        if (h.pi_p >= static_cast<uint64_t>(LM_CAP)) throw std::logic_error("count: a level past the mu/lpf table's cap");
+        if (h.pi_p >= static_cast<uint64_t>(LM_CAP)) throw std::logic_error("count: a level past the mu/lpf table's cap (rebuild with -DLM_BITS_SET=24)");
         h.np = N / h.p;
         h.n_min = y / h.p + 1;
         h.n_max = static_cast<uint64_t>(std::min<T>(y, h.np / h.p / h.p)); // N / p^3 (p^3 itself may pass 2^64)
@@ -2361,7 +2462,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                     }
             });
         }
-        const uint8_t* const lmd = lm.data();
+        const LmTable& lmt = lm; // the walks below index it; it owns the layout
         // COUNT_TABLE_CHECK_SET: the tables the pass below only reads, as they
         // stand before it (their PAD and sentinels left out).
         struct TableSum {
@@ -2372,11 +2473,12 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
         };
         [[maybe_unused]] std::vector<TableSum> tsum;
         if constexpr (COUNT_TABLE_CHECK_SET) {
-            tsum = {{"mu/lpf table", lm.data(), 3 * lm.size(), 0},
+            tsum = {{"mu/lpf table", lm.lo(), lm.lo_bytes(), 0},
                     {"candidate tiers", tbits.data(), tbits.size() * 8, 0},
                     {"count index", C.bits.data(), C.bits.size() * 8, 0},
                     {"prime list", C.p.cum_data(), C.p.cum_bytes(), 0},
                     {"prime list anchors", C.p.anchor_data(), C.p.anchor_bytes(), 0}};
+            if constexpr (LmTable::SPLIT) tsum.push_back({"mu/lpf nibbles", lm.hi(), lm.hi_bytes(), 0});
             for (TableSum& t : tsum) t.sum = table_sum(t.p, t.bytes, threads);
         }
         // v by the fast division (leaf_bits) needs v < 2^52 and n < 2^52,
@@ -2848,7 +2950,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                                     const uint64_t base = wi * 64 + 48 - 16 * c;
                                                     const uint64_t lim = top + 1 > base ? std::min<uint64_t>(top + 1 - base, 16) : 0;
                                                     const __mmask16 ml = static_cast<__mmask16>(lim >= 16 ? 0xFFFFu : (1u << lim) - 1);
-                                                    const __m512i ev = _mm512_permutexvar_epi32(rev, _mm512_maskz_mov_epi32(ml, lm_load16(lmd + 3 * base)));
+                                                    const __m512i ev = _mm512_permutexvar_epi32(rev, _mm512_maskz_mov_epi32(ml, lmt.vec16(base)));
                                                     const __mmask16 m = _mm512_mask_cmpgt_epi32_mask(static_cast<__mmask16>(w >> (16 * c)),
                                                                                                      _mm512_abs_epi32(ev), qv);
                                                     _mm512_storeu_si512(bn + nb, _mm512_maskz_compress_epi32(m, _mm512_add_epi32(nwv, wd[c])));
@@ -2892,11 +2994,11 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                                     // byte 7 - c of w, reversed. Read up to top only (the last
                                                     // word of lm may be partial).
                                                     const uint64_t base = wi * 64 + 8 * c;
-                                                    const uint8_t* const src = lmd + 3 * base;
+                                                    const __m256i raw = lmt.vec8(base);
                                                     const __m256i ev =
                                                         base + 8 <= top + 1
-                                                            ? lm_load8(src)
-                                                            : _mm256_and_si256(lm_load8(src), _mm256_cmpgt_epi32(_mm256_set1_epi32(static_cast<int32_t>(
+                                                            ? raw
+                                                            : _mm256_and_si256(raw, _mm256_cmpgt_epi32(_mm256_set1_epi32(static_cast<int32_t>(
                                                                                               top + 1 > base ? top + 1 - base : 0)),
                                                                                           lanes));
                                                     const unsigned m =
@@ -2927,7 +3029,7 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                     } else
     #endif
                                     {
-                                        const uint8_t* le = lmd + 3 * ((wi << 6) + 63); // word wi's entries of lm, from its top
+                                        uint64_t ke = (wi << 6) + 63; // word wi's top entry of lm, counting down
                                         for (bool more = true; more;) {
                                             LeafN bn[LEAF_BATCH];
                                             int32_t be[LEAF_BATCH];
@@ -2942,13 +3044,13 @@ LmoStats phi_lmo(T N, uint64_t a, uint64_t y, const Counter& C, const LmTable& l
                                                     --wi;
                                                     ph = ph ? ph - 1 : static_cast<unsigned>(LM_PHASES - 1);
                                                     nw -= LM_W64.step[ph];
-                                                    le -= 3 * 64;
+                                                    ke -= 64;
                                                     w = b[wi] & (wi == il ? mlo : ~uint64_t{0});
                                                     continue;
                                                 }
                                                 const unsigned j = static_cast<unsigned>(__builtin_ctzll(w));
                                                 w &= w - 1;
-                                                const int32_t e = lm_entry(le - 3 * static_cast<std::ptrdiff_t>(j));
+                                                const int32_t e = lmt[ke - j];
                                                 bn[nb] = static_cast<LeafN>(nw + LM_W64.down[ph][j]);
                                                 be[nb] = e;
                                                 nb += static_cast<uint64_t>(e < 0 ? -e : e) > qi;

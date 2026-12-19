@@ -3588,6 +3588,94 @@ per-kernel wheel (the layout would differ by kernel, for 4.5% of RAM) or the AVX
 to rebuild its offsets instead of loading them. Unmeasured: the server, whose walk is AVX-512
 like the dev PC's, so it is expected to gain and was not the question.
 
+### Where count's memory is, by N, and the index windows' 2^24 floor (open, 2026-12-19)
+
+ERA_MEM=1 on the dev PC, 12 threads, the mod-2310 wheel. Every structure scales with y except
+the index windows and the count index, which are flat, so the picture turns over between the two:
+
+| | 1e20 (0.808 GiB) | 1e21 (1.462 GiB) |
+| --- | ---: | ---: |
+| mu/lpf table | 29.7% | 43.7% |
+| index windows | **38.7%** | 21.4% |
+| A + C's primes | 8.7% | 9.6% |
+| prime list | 7.9% | 8.8% |
+| reciprocals | 5.9% | 7.9% |
+| candidate tiers | 3.7% | 5.5% |
+| count index | 5.2% | 2.9% |
+
+The windows are 320 MiB whatever N is, from two buffers of pi_window_words() = max(2^24, 2
+threads base_window_bytes(sqrt N) / 8) words at 10 bytes a word. The floor is what binds, and by a
+long way: par is 0.4M words at 1e20 against the floor's 16.8M, and it only overtakes it at 1e26
+(20 threads) or 1e27 (12), so the floor sets the window at every N this is run at today.
+
+Lowering it to 2^22 measured, ABBA, pi right in every run:
+
+| | peak | time |
+| --- | ---: | ---: |
+| 1e17, 1e18, 1e19 | identical to 0.2 MiB | identical |
+| 1e20, floor 2^24 | 778.0 MiB | 53.5 s |
+| 1e20, floor 2^22 | **545.1 MiB** | 53.5 s |
+| 1e21, floor 2^24 | 1.33 GiB | 223.1 s |
+| 1e21, floor 2^22 | 1.26 GiB | 220.1 s |
+
+So -233 MiB at 1e20 and -72 MiB at 1e21, for no time; the 1e21 figure reproduces an earlier
+measurement on the mod-30 build to 0.3 MiB, so it is the shape of the thing and not noise. Below
+1e20 nothing moves at all: the allocation is the same 320 MiB, but a range that fits in less than
+one window only ever touches part of it, so it never becomes resident. That also disposes of the
+puzzle this left open before -- the saving is not the allocation, it is how much of the allocation
+is resident at the peak, and that is 271 MiB of the 320 at 1e20 but only 185 at 1e21. Why it falls
+with N is not explained here.
+
+Worth it for the mid range on its own terms: 545.1 MiB at 1e20 is within 1 MiB of primecount's
+546.1 on the server, i.e. the 1.44x of the BENCHMARK table becomes 1.00x. It is not a lever for
+the target sizes -- 320 MiB is 0.7% of 1e25's 46.3 GiB -- and the floor's own reason is not
+documented, so what the floor should be (2^22 was the knee of an earlier sweep; 2^21 gave nothing
+more) wants deciding before it moves.
+
+Done next, for the sizes that matter: the entries' width, which is the entry below. Still
+unexamined: A + C's primes and the reciprocals, 17.5% together at 1e21 and growing with y.
+
+### The mu/lpf table at 20 bits: two planes, a sixth off the table for 0.77% of D (kept, 2026-12-19)
+
+Twenty-four bits an entry was right for a table indexed to 2^104, and five bits too many for any N
+that will be run. A reader never wants pi(lpf(n)) itself; it only has to tell it from pi(p) of its
+own level, and every level's p is below N^(1/4), so the width has to resolve pi(N^(1/4)) and no
+more: 2.7e4 at 1e22, 1.3e5 at 1e25, 2.3e5 at 1e26, 2.0e6 at 1e30. Eighteen bits and a sign carry
+1e26; nineteen and a sign carry 3.5e27, a hundred times past the largest count anyone has run. Two
+bytes would reach only ~2.2e22, so 20 bits -- 2.5 bytes an entry -- is the width, a sixth off a
+table that is 58% of the peak at 1e25.
+
+What 2.5 bytes costs is not arithmetic but the layout, and that is the walk's business: it breaks
+both "entry k at 3k" and the two vector unpackers. The table therefore splits in two planes, the
+low 16 bits of every entry and then a nibble each, both byte-addressable. Unpacking 16 entries is
+then ten vector operations where three bytes took four: widen the low halves, double each nibble
+byte so two lanes share it, shift the odd lanes' nibble down, mask it, raise it 16 and recompose,
+then shift the sign in from bit 19. The builder's blocks start on even entries and cover an even
+count of them, so a nibble byte is never shared between threads and never read before it is
+written: the even entry writes the byte, the odd one adds to it.
+
+The table on the dev PC at 1e20 falls from 0.623 to 0.519 bytes a number -- exactly 2.5/3, so
+nothing was lost to padding -- and the peak from 777.8 to 736.8 MiB, -5.27%, which is the sixth
+off a table that is 31.6% of the peak there and no more. The gain is up top, where the table is
+most of the peak: -9.7% of the total at 1e25 and 1e26, 60.15 to 54.31 GiB at 1e26 (projection: the
+factor is measured here, its share at 1e25 on the server).
+
+What it costs, D alone at 1e21 on the dev PC, two rounds that agree to the fifth decimal in
+instructions: +1.23% instructions for +0.77% cycles, and -1.19% L1d misses, since the walk reads
+the whole table and a sixth less of it fits better. Less than the instruction count suggests,
+because the unpack is amortised over a division and a count per surviving leaf. The run at 1e20
+cannot see it: 52.44 / 54.01 / 51.97 / 52.00 s in ABBA order, 2.03 s of spread within the narrow
+pair against 0.44 within the wide one, so the first narrow run is a start-up and not a cost. With D
+at 43-50% of a run, +0.77% of D is +0.4% of the whole.
+
+Default since this entry (LM_BITS_SET=20; 24 still builds and is byte-strided as before). The
+narrow build cannot answer wrongly past its reach, only refuse: the level guard already threw when
+a level passed the table's cap, and with the cap at 2^19 - 1 that is N above ~3.5e27. Checked by
+lowering the cap on purpose (LM_CAP_SET=16, which moves the wall down to N ~ 7.9e6) and confirming
+it aborts rather than counting. 1e30 will want 24 bits, or a width chosen from N: both layouts are
+compiled from one source today, but the choice is at build time, since a runtime one would double
+the hottest kernel.
+
 ### D per CPU on the hybrids: the P-cores' segments up to 256 KiB and the walk by vectors, the E-cores' 32 KiB without it (kept, 2026-12-14)
 
 The hybrids kept D's segments at 32 KiB on every core, since four E-cores sieving segments out
