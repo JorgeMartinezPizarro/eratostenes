@@ -3648,7 +3648,14 @@ A third of the peak for no time. The two wide runs agree to the MiB and the two 
 by 17, and that difference is the result itself: the peak stops being a fixed allocation and
 becomes whichever phase happens to hold the most, which is also why 2^21 took nothing further.
 Where many windows would eventually cost is where the floor stops applying anyway, par passing it
-at 1e26 on 20 threads and 1e27 on 12. test_count.sh passes at the new floor on the seven variants
+at 1e26 on 20 threads and 1e27 on 12.
+
+Confirmed on the server (i5-13500, 20 threads, Debian, exact VmHWM) by a BENCHMARK round before and
+after, which also reproduces the figures measured by forcing the window: 1e20 745.0 -> 513.6 MiB
+(-231.4, against the -233 forced) and 1e21 1.24 -> 1.17 GiB (-72 MiB, the same -72), for 40.770 s
+against 40.447 and 164.501 against 164.060, i.e. nothing. With that, no row of the count table uses
+more memory than primecount any more -- the RAM ratios run 0.71, 0.82, 1.00, 0.95 and 0.99 where
+1e20 stood at 1.36 -- while the time ratios stay 0.89 to 0.96. test_count.sh passes at the new floor on the seven variants
 that machine builds over ten cases, `small` among them, which lowers the window threshold to 480
 numbers so the windowed path runs at small N; on that machine primecount's y did not match
 count's, so the terms were checked across variants and not against primecount.
