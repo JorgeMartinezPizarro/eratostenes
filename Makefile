@@ -45,9 +45,8 @@ GIT_DESC := $(shell git describe --always --dirty 2>/dev/null || echo "?")
 COMPOSE_ENV := -e ERATOSTENES_COMMIT=$(GIT_DESC)
 
 .PHONY: all portable debug clean fclean re docker run variant \
-        test test-count benchmark benchmark-tails benchmark-count benchmark-mini benchmark-ab benchmark-print docker-dev docker-test \
-        docker-benchmark docker-benchmark-tails docker-benchmark-mini docker-benchmark-ab \
-        docker-benchmark-print
+        test test-count benchmark benchmark-tails benchmark-count benchmark-ab docker-dev docker-test \
+        docker-benchmark docker-benchmark-tails docker-benchmark-count docker-benchmark-ab
 
 # --- release (default) ---
 all: $(BIN) $(BIN_COUNT)
@@ -147,12 +146,6 @@ benchmark-tails: $(BIN)
 benchmark-count: $(BIN_COUNT)
 	bash scripts/benchmark_count.sh
 
-# Short diagnosis of a machine (scripts/benchmark_mini.sh): caches per
-# sysfs, the automatic choices, and a sweep of segment, sparse cutoff and
-# prefetch over the last 1e10 below 1e13, against primesieve.
-# N/WIDTH/THREADS/SEGMENTS from the environment.
-benchmark-mini: $(BIN)
-	bash scripts/benchmark_mini.sh
 
 # Interleaved A/B of two eratostenes runs on the tail of one or more N
 # (scripts/benchmark_ab.sh): each side a binary and options; perf stat
@@ -163,12 +156,6 @@ benchmark-mini: $(BIN)
 benchmark-ab: $(BIN)
 	bash scripts/benchmark_ab.sh
 
-# --print against primesieve --print (scripts/benchmark_print.sh): to /dev/null,
-# to a file and to a file flushed to the disk, both programs run from and
-# writing to /tmp; the outputs are compared. NS/TARGETS/THREADS/REPS/DIR from
-# the environment.
-benchmark-print:
-	bash scripts/benchmark_print.sh
 
 # --- the same targets inside Docker (docker/Dockerfile's `dev` stage), built
 # with the container's gcc for its CPU. The environment variables above are
@@ -185,11 +172,9 @@ docker-benchmark: docker-dev
 docker-benchmark-tails: docker-dev
 	$(COMPOSE) run --rm -e THREADS -e REPS -e NS -e WIDTH -e SEGMENT -e WARMUP $(COMPOSE_ENV) dev make benchmark-tails
 
-docker-benchmark-mini: docker-dev
-	$(COMPOSE) run --rm -e THREADS -e N -e WIDTH -e SEGMENTS $(COMPOSE_ENV) dev make benchmark-mini
+docker-benchmark-count: docker-dev
+	$(COMPOSE) run --rm -e THREADS -e NS -e REPS -e COUNT_ARGS -e WARMUP $(COMPOSE_ENV) dev make benchmark-count
 
 docker-benchmark-ab: docker-dev
 	$(COMPOSE) run --rm -e THREADS -e N -e NS -e WIDTH -e REPS -e A -e B -e BIN_A -e BIN_B -e EVENTS -e PERF -e WARMUP $(COMPOSE_ENV) dev make benchmark-ab
 
-docker-benchmark-print: docker-dev
-	$(COMPOSE) run --rm -e THREADS -e NS -e TARGETS -e REPS -e DIR $(COMPOSE_ENV) dev make benchmark-print

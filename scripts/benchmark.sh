@@ -69,7 +69,7 @@ fi
 echo "Rebuilding eratostenes..." >&2
 make re >/tmp/benchmark_build.log 2>&1 || { cat /tmp/benchmark_build.log >&2; exit 1; }
 
-source scripts/lib.sh # mean_of, warm_up, clock_start, clock_stop
+source scripts/lib.sh # mean_of, warm_up, clock_start/stop, table_start/add/finish
 warm_up "$BIN" "$THREADS" "$WARMUP"
 clock_start
 
@@ -99,7 +99,24 @@ run_ps() { # n expected -> sets t_p, m_p
     fi
 }
 
-declare -A ERATO_TIME PRIMESIEVE_TIME ERATO_MEM PRIMESIEVE_MEM
+table_start "$THREADS" \
+    "| N | eratostenes | primesieve | ratio | eratostenes RAM | primesieve RAM | RAM ratio |" \
+    "|---|---:|---:|---:|---:|---:|---:|"
+
+# The row as it stands after the reps so far (see benchmark_count.sh).
+row() {
+    local te tp me mp ratio
+    te=$(mean_of 3 "${times_e[@]}")
+    tp=$(mean_of 3 "${times_p[@]}")
+    me=$(max_of "${mems_e[@]}")
+    mp=$(max_of "${mems_p[@]}")
+    # %.1f rounds anything in [0.95, 1.05) up to "1.0x", which hides a real
+    # few-percent win under primesieve (e.g. 0.97 -> "1.0x" reads as a tie).
+    # Two decimals keeps that visible as "0.97x" instead.
+    ratio=$(awk -v a="$te" -v b="$tp" 'BEGIN{printf "%.2f", a/b}')
+    printf '| %s | %ss | %ss | %sx | %s | %s | %s |' "$n" "$te" "$tp" "$ratio" \
+        "$(mem_fmt "$me")" "$(mem_fmt "$mp")" "$(mem_ratio "$me" "$mp")"
+}
 
 for i in "${!NS[@]}"; do
     n="${NS[$i]}"
@@ -110,29 +127,13 @@ for i in "${!NS[@]}"; do
         else run_ps "$n" "$expected"; run_era "$n" "$expected"; fi
         times_e+=("$t_e"); times_p+=("$t_p")
         mems_e+=("$m_e"); mems_p+=("$m_p")
-        echo "  n=$n rep=$r eratostenes=${t_e}s/$(mem_fmt "$m_e") primesieve=${t_p}s/$(mem_fmt "$m_p") [ok]" >&2
+        [ -n "${VERBOSE:-}" ] &&
+            echo "  n=$n rep=$r eratostenes=${t_e}s/$(mem_fmt "$m_e") primesieve=${t_p}s/$(mem_fmt "$m_p") [ok]" >&2
+        table_put "$(row)"
     done
-    ERATO_TIME["$n"]=$(mean_of 3 "${times_e[@]}")
-    PRIMESIEVE_TIME["$n"]=$(mean_of 3 "${times_p[@]}")
-    ERATO_MEM["$n"]=$(max_of "${mems_e[@]}")
-    PRIMESIEVE_MEM["$n"]=$(max_of "${mems_p[@]}")
+    table_commit
 done
 
 clock_stop
-echo >&2
-bash scripts/machine_info.sh "$THREADS" \
-    "mean of $REPS, pairs interleaved; RAM: peak resident, largest of the $REPS; $CLOCK"
-echo
-echo "| N | eratostenes | primesieve | ratio | eratostenes RAM | primesieve RAM | RAM ratio |"
-printf "|---|---:|---:|---:|---:|---:|---:|\n"
-for n in "${NS[@]}"; do
-    te="${ERATO_TIME[$n]}"
-    tp="${PRIMESIEVE_TIME[$n]}"
-    # %.1f rounds anything in [0.95, 1.05) up to "1.0x", which hides a real
-    # few-percent win under primesieve (e.g. 0.97 -> "1.0x" reads as a tie).
-    # Two decimals keeps that visible as "0.97x" instead.
-    ratio=$(awk -v a="$te" -v b="$tp" 'BEGIN{printf "%.2f", a/b}')
-    printf "| %s | %ss | %ss | %sx | %s | %s | %s |\n" "$n" "$te" "$tp" "$ratio" \
-        "$(mem_fmt "${ERATO_MEM[$n]}")" "$(mem_fmt "${PRIMESIEVE_MEM[$n]}")" \
-        "$(mem_ratio "${ERATO_MEM[$n]}" "${PRIMESIEVE_MEM[$n]}")"
-done
+table_note "mean of $REPS, pairs interleaved; RAM: peak resident, largest of the $REPS; $CLOCK"
+table_finish

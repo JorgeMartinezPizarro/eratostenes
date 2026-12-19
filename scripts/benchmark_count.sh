@@ -16,10 +16,10 @@
 # Usage: bash scripts/benchmark_count.sh   (or: make benchmark-count)
 #   NS="1e16 1e17" REPS=3 make benchmark-count
 # Env overrides:
-#   NS          space-separated N list, integers or 1eX (default: "1e10 1e11
-#               1e12 1e13 1e14 1e15 1e16 1e17 1e18"). On the tower (i5-11400F,
-#               12 threads) 1e18 costs ~7 s for count and ~4 s for
-#               primecount 9.1 per pair.
+#   NS          space-separated N list, integers or 1eX (default: "1e15 1e16
+#               1e17 1e18 1e19 1e20"). On the tower (i5-11400F, 12 threads)
+#               1e18 costs ~7 s for count and ~4 s for primecount 9.1 per
+#               pair, 1e20 about 52 s and 44 s.
 #   REPS        runs per program and N, as interleaved pairs alternating which
 #               one goes first (count/primecount, primecount/count, ...); the
 #               table shows each one's mean (default: 1). See benchmark.sh for
@@ -32,6 +32,8 @@
 #               (default: 30; 0 = none), for the same reason as warm_up in
 #               scripts/lib.sh: the first pairs then run at the same clock as
 #               the rest.
+#   VERBOSE     1 to print a line per run as well (default: none; the table
+#               fills in on its own, a row per N).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -45,7 +47,8 @@ WARMUP="${WARMUP:-30}"
 read -ra NS <<< "${NS:-1e15 1e16 1e17 1e18 1e19 1e20}"
 read -ra EXTRA <<< "${COUNT_ARGS:-}"
 
-source scripts/lib.sh # to_dec, mean_of, clock_start, clock_stop
+source scripts/lib.sh # to_dec, mean_of, clock_start/stop, table_start/add/finish
+export MACHINE_REF=primecount # the reference named above the table
 
 [[ "$REPS" =~ ^[1-9][0-9]*$ ]] || { echo "REPS: a positive integer, not '$REPS'" >&2; exit 1; }
 [[ "$THREADS" =~ ^[1-9][0-9]*$ ]] || { echo "THREADS: a positive integer, not '$THREADS'" >&2; exit 1; }
@@ -72,6 +75,9 @@ if (( WARMUP > 0 )); then
     done
 fi
 clock_start
+table_start "$THREADS" \
+    "| N | count | primecount | ratio | count RAM | primecount RAM | RAM ratio |" \
+    "|---|---:|---:|---:|---:|---:|---:|"
 
 run_count() { # n -> sets t_c, pi_c, m_c
     local out
@@ -90,7 +96,21 @@ run_pc() { # n -> sets t_p, pi_p, m_p
     [ -n "$t_p" ] || { echo "n=$1: no time in primecount's output:" >&2; echo "$out" >&2; exit 1; }
 }
 
-declare -A COUNT_TIME PC_TIME COUNT_MEM PC_MEM
+# The row as it stands after the reps so far: the means of what has been
+# measured, so the figures settle as the N's reps land.
+row() {
+    local tc tp mc mp ratio
+    tc=$(mean_of 3 "${times_c[@]}")
+    tp=$(mean_of 3 "${times_p[@]}")
+    mc=$(max_of "${mems_c[@]}")
+    mp=$(max_of "${mems_p[@]}")
+    # Two decimals, as in benchmark.sh; N/A when primecount's time rounds to
+    # 0.000 s (small N), where a ratio means nothing.
+    ratio=$(awk -v a="$tc" -v b="$tp" 'BEGIN{if (b > 0) printf "%.2fx", a/b; else printf "N/A"}')
+    printf '| %s | %ss | %ss | %s | %s | %s | %s |' "$n" "$tc" "$tp" "$ratio" \
+        "$(mem_fmt "$mc")" "$(mem_fmt "$mp")" "$(mem_ratio "$mc" "$mp")"
+}
+
 for i in "${!NS[@]}"; do
     n="${NS[$i]}"
     d="${DEC[$i]}"
@@ -104,29 +124,15 @@ for i in "${!NS[@]}"; do
         fi
         times_c+=("$t_c"); times_p+=("$t_p")
         mems_c+=("$m_c"); mems_p+=("$m_p")
-        echo "  n=$n rep=$r count=${t_c}s/$(mem_fmt "$m_c") primecount=${t_p}s/$(mem_fmt "$m_p") pi=$pi_c [ok]" >&2
+        [ -n "${VERBOSE:-}" ] &&
+            echo "  n=$n rep=$r count=${t_c}s/$(mem_fmt "$m_c") primecount=${t_p}s/$(mem_fmt "$m_p") pi=$pi_c [ok]" >&2
+        table_put "$(row)"
     done
-    COUNT_TIME["$n"]=$(mean_of 3 "${times_c[@]}")
-    PC_TIME["$n"]=$(mean_of 3 "${times_p[@]}")
-    COUNT_MEM["$n"]=$(max_of "${mems_c[@]}")
-    PC_MEM["$n"]=$(max_of "${mems_p[@]}")
+    table_commit
 done
 
 clock_stop
 note="mean of $REPS, pairs interleaved; RAM: peak resident, largest of the $REPS; $CLOCK"
 [ -n "${COUNT_ARGS:-}" ] && note="count $COUNT_ARGS; $note"
-echo >&2
-MACHINE_REF=primecount bash scripts/machine_info.sh "$THREADS" "$note"
-echo
-echo "| N | count | primecount | ratio | count RAM | primecount RAM | RAM ratio |"
-printf "|---|---:|---:|---:|---:|---:|---:|\n"
-for n in "${NS[@]}"; do
-    tc="${COUNT_TIME[$n]}"
-    tp="${PC_TIME[$n]}"
-    # Two decimals, as in benchmark.sh; N/A when primecount's time rounds to
-    # 0.000 s (small N), where a ratio means nothing.
-    ratio=$(awk -v a="$tc" -v b="$tp" 'BEGIN{if (b > 0) printf "%.2fx", a/b; else printf "N/A"}')
-    printf "| %s | %ss | %ss | %s | %s | %s | %s |\n" "$n" "$tc" "$tp" "$ratio" \
-        "$(mem_fmt "${COUNT_MEM[$n]}")" "$(mem_fmt "${PC_MEM[$n]}")" \
-        "$(mem_ratio "${COUNT_MEM[$n]}" "${PC_MEM[$n]}")"
-done
+table_note "$note"
+table_finish

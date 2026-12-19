@@ -1,6 +1,6 @@
 # Benchmarks
 
-`eratostenes` against [primesieve](https://github.com/kimwalisch/primesieve), one section per machine, newest CPU first: the count table (`make benchmark`, pi(N)) and the tails table (`make benchmark-tails`, the last 1e11 numbers below each N), same thread count for both programs. Ratio = eratostenes / primesieve: below 1 means eratostenes is faster. Each time is the mean of REPS interleaved pairs (eratostenes, primesieve, eratostenes, ...).
+`eratostenes` against [primesieve](https://github.com/kimwalisch/primesieve) and `count` against [primecount](https://github.com/kimwalisch/primecount), one section per machine, newest CPU first: the sieve table (`make benchmark`, every prime up to N, counted), the tails table (`make benchmark-tails`, the last 1e11 numbers below each N) and the count table (`make benchmark-count`, pi(N) by Gourdon's method, which never enumerates the primes). Both programs of a pair get the same thread count. Ratio = ours / theirs: below 1 means ours is faster. Each time is the mean of REPS interleaved pairs (ours, theirs, ours, ...). The count table carries each program's peak resident memory as well, because for counting past 1e25 the memory per node is what binds, not the cores. On Linux that is the kernel's own high-water mark; on Windows only the working set can be read, sampled as the run goes, so those figures are a little low and a run too short to sample says `?`.
 
 ## Intel Core Ultra 7 255HX
 
@@ -101,6 +101,15 @@ Intel Core i5-11400F (Rocket Lake, 2021), 32 GB. 12 threads (2 per core); L1d 28
 | 1e16 | 5.464s | 6.943s | 0.79x |
 | 1e17 | 6.683s | 8.594s | 0.78x |
 | 1e18 | 9.081s | 10.937s | 0.83x |
+
+| N | count | primecount | ratio | count RAM | primecount RAM | RAM ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| 1e15 | 0.104s | 0.107s | 0.97x | ? | ? | N/A |
+| 1e16 | 0.304s | 0.370s | 0.82x | 26.2 MiB | 20.8 MiB | 1.26x |
+| 1e17 | 1.171s | 1.301s | 0.90x | 50.9 MiB | 44.7 MiB | 1.14x |
+| 1e18 | 3.683s | 4.807s | 0.77x | 111.0 MiB | 69.6 MiB | 1.60x |
+| 1e19 | 14.198s | 18.755s | 0.76x | 267.2 MiB | 162.6 MiB | 1.64x |
+| 1e20 | 70.383s | 79.321s | 0.89x | 716.0 MiB | 403.7 MiB | 1.77x |
 
 ## Intel Core i7-4770HQ
 

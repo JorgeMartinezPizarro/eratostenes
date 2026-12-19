@@ -62,7 +62,7 @@ fi
 
 # Numbers stay decimal strings: N goes up to 2^64 - 1, and bash arithmetic
 # stops at 2^63 - 1 (1e19 overflowed it).
-source scripts/lib.sh # to_dec, dec_sub, dec_mod, num_lt, mean_of, warm_up, clock_start, clock_stop
+source scripts/lib.sh # to_dec, dec_sub, dec_mod, num_lt, mean_of, warm_up, clock_start/stop, table_*
 
 width=$(to_dec "$WIDTH")
 for n in $NS; do to_dec "$n" >/dev/null || exit 1; done # a typo stops here, not after the warm-up
@@ -85,7 +85,25 @@ run_ps() { # stop start -> sets t_p, c_p, m_p
     t_p=$(echo "$out" | sed -nE 's/^Seconds: *([0-9.]+)$/\1/p')
     c_p=$(echo "$out" | grep -oE '^[0-9]+$' | head -1 || true)
 }
-declare -A MEAN_E MEAN_P COUNT MEM_E MEM_P
+table_start "$THREADS" \
+    "| N | eratostenes | primesieve | ratio | eratostenes RAM | primesieve RAM | RAM ratio |" \
+    "|---|---:|---:|---:|---:|---:|---:|"
+# The row as it stands after the reps so far (see benchmark_count.sh). Same
+# layout as README.md's tail table: the window width goes in the line above it,
+# and the counts -- checked below, equal or the script stopped -- follow the
+# table on one line rather than taking one per run.
+row() {
+    local te tp me mp ratio
+    te=$(mean_of 3 "${times_e[@]}")
+    tp=$(mean_of 3 "${times_p[@]}")
+    me=$(max_of "${mems_e[@]}")
+    mp=$(max_of "${mems_p[@]}")
+    ratio=$(awk -v a="$te" -v b="$tp" 'BEGIN{printf "%.2f", a / b}')
+    printf '| %s | %ss | %ss | %sx | %s | %s | %s |' "$n" "$te" "$tp" "$ratio" \
+        "$(mem_fmt "$me")" "$(mem_fmt "$mp")" "$(mem_ratio "$me" "$mp")"
+}
+
+counts=
 for n in $NS; do
     stop=$(to_dec "$n")
     # Both programs keep an 8-byte entry per base prime in each thread's
@@ -98,7 +116,7 @@ for n in $NS; do
     avail_kb=$(sed -nE 's/^MemAvailable: *([0-9]+) kB$/\1/p' /proc/meminfo 2>/dev/null || true)
     [ -n "$avail_kb" ] || avail_kb=$(sed -nE 's/^MemFree: *([0-9]+) kB$/\1/p' /proc/meminfo 2>/dev/null || true)
     if [ -n "$avail_kb" ] && [ "$need_kb" -gt "$avail_kb" ]; then
-        echo "  N=$n: skipped, needs ~$(awk -v k="$need_kb" 'BEGIN{printf "%.1f", k / 1048576}') GiB with $THREADS threads and MemAvailable is $(awk -v k="$avail_kb" 'BEGIN{printf "%.1f", k / 1048576}') GiB (try fewer THREADS)" >&2
+        table_say "  N=$n: skipped, needs ~$(awk -v k="$need_kb" 'BEGIN{printf "%.1f", k / 1048576}') GiB with $THREADS threads and MemAvailable is $(awk -v k="$avail_kb" 'BEGIN{printf "%.1f", k / 1048576}') GiB (try fewer THREADS)"
         continue
     fi
     if ! diff=$(dec_sub "$stop" "$width") || [ "$diff" = 0 ]; then
@@ -121,28 +139,15 @@ for n in $NS; do
         count="$c_e"
         times_e+=("$t_e"); times_p+=("$t_p")
         mems_e+=("$m_e"); mems_p+=("$m_p")
-        echo "  N=$n rep=$r eratostenes=${t_e}s/$(mem_fmt "$m_e") primesieve=${t_p}s/$(mem_fmt "$m_p") ($count primes) [ok]" >&2
+        [ -n "${VERBOSE:-}" ] &&
+            echo "  N=$n rep=$r eratostenes=${t_e}s/$(mem_fmt "$m_e") primesieve=${t_p}s/$(mem_fmt "$m_p") ($count primes) [ok]" >&2
+        table_put "$(row)"
     done
-    MEAN_E[$n]=$(mean_of 3 "${times_e[@]}")
-    MEAN_P[$n]=$(mean_of 3 "${times_p[@]}")
-    MEM_E[$n]=$(max_of "${mems_e[@]}")
-    MEM_P[$n]=$(max_of "${mems_p[@]}")
-    COUNT[$n]="$count"
+    table_commit
+    counts="$counts $n=$count"
 done
 
 clock_stop
-echo
-bash scripts/machine_info.sh "$THREADS" \
-    "last $WIDTH below N, mean of $REPS, pairs interleaved; RAM: peak resident, largest of the $REPS; $CLOCK"
-echo
-# Same layout as README.md's tail table: the window width goes in the header
-# line above, the counts (checked above) stay in the progress lines.
-echo "| N | eratostenes | primesieve | ratio | eratostenes RAM | primesieve RAM | RAM ratio |"
-echo "|---|---:|---:|---:|---:|---:|---:|"
-for n in $NS; do
-    [ -n "${COUNT[$n]:-}" ] || continue # skipped for memory
-    ratio=$(awk -v a="${MEAN_E[$n]}" -v b="${MEAN_P[$n]}" 'BEGIN{printf "%.2f", a / b}')
-    printf "| %s | %ss | %ss | %sx | %s | %s | %s |\n" "$n" "${MEAN_E[$n]}" "${MEAN_P[$n]}" "$ratio" \
-        "$(mem_fmt "${MEM_E[$n]}")" "$(mem_fmt "${MEM_P[$n]}")" \
-        "$(mem_ratio "${MEM_E[$n]}" "${MEM_P[$n]}")"
-done
+table_note "last $WIDTH below N, mean of $REPS, pairs interleaved; RAM: peak resident, largest of the $REPS; $CLOCK"
+[ -n "$counts" ] && table_say "primes counted (both programs agreed):$counts"
+table_finish

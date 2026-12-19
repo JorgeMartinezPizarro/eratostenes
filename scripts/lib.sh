@@ -1,6 +1,6 @@
 #!/bin/bash
 # Shared helpers for the benchmark scripts (benchmark.sh, benchmark_tails.sh,
-# benchmark_mini.sh, benchmark_ab.sh): `source scripts/lib.sh` after the
+# benchmark_count.sh, benchmark_ab.sh): `source scripts/lib.sh` after the
 # cd to the repo root. Nothing here runs anything.
 
 # "1e13" / "1.8e19" / "100000" -> plain digits (a whole number, as the CLI
@@ -218,3 +218,89 @@ mem_ratio() {
 # largest, not the mean: a peak is what the machine had to hold, and
 # averaging it away would hide the round that needed the most.
 max_of() { printf '%s\n' "$@" | awk 'NR == 1 || $1 > m { m = $1 } END { print m + 0 }'; }
+
+# --- the benchmark tables, filled in as the round goes --------------------
+#
+# What is wanted on screen while a round runs is the table itself, growing:
+# the whole block -- the two machine lines, the header, every row -- is kept
+# here and redrawn in place, and what is left at the end is exactly what goes
+# in BENCHMARK.md, clock and all. The row of the N being measured is there
+# from its first rep and is rewritten as each one lands (table_put), so the
+# figures move until that N is done and the row is fixed (table_commit).
+# Redrawing wants a terminal whose lines do not wrap; with stdout redirected
+# (or a narrow one) there is nothing to rewrite, so a row appears on stderr
+# once it is final and stdout gets the finished table at the end -- `... >
+# table.md` is clean either way. VERBOSE=1 keeps the old line per run, on
+# stderr, for a round that is being debugged rather than recorded.
+
+# table_start THREADS HEADER SEPARATOR -- MACHINE_REF as the caller sets it.
+table_start() {
+    TBL_MACH=$(bash scripts/machine_info.sh "$1")
+    TBL_HEAD=$2
+    TBL_SEP=$3
+    TBL_ROWS=()
+    TBL_NOTE=
+    TBL_PROV=0 # 1 while the last row is still collecting its reps
+    TBL_SAID=()
+    TBL_SHOWN=0 # lines of the block on screen; 0 while none are
+    TBL_LIVE=0
+    # A line per run (VERBOSE) would land inside the block and throw the
+    # redraw off, so the two are exclusive: then the table prints at the end.
+    if [ -t 1 ] && [ -z "${VERBOSE:-}" ]; then
+        local cols wide
+        cols=$(tput cols 2>/dev/null || echo 0)
+        wide=$(printf '%s\n%s\n' "$TBL_MACH" "$TBL_HEAD" | awk '{if (length > m) m = length} END {print m + 0}')
+        (( cols > 0 && cols >= wide )) && TBL_LIVE=1
+    fi
+}
+
+table_note() { TBL_NOTE=$1; } # the line above the table, once the clock is known
+
+# table_say MSG: something that is not a row (an N skipped for memory, the
+# counts a round checked). Live it would land in the middle of the block and
+# throw the redraw off by a line, so it waits and follows the finished table;
+# otherwise it goes to stderr as it happens.
+table_say() {
+    if (( TBL_LIVE )); then TBL_SAID+=("$1"); else printf '%s\n' "$1" >&2; fi
+}
+
+table_body() {
+    printf '%s%s\n\n%s\n%s\n' "$TBL_MACH" "${TBL_NOTE:+; $TBL_NOTE}" "$TBL_HEAD" "$TBL_SEP"
+    (( ${#TBL_ROWS[@]} )) && printf '%s\n' "${TBL_ROWS[@]}"
+    return 0
+}
+
+table_draw() { # over the block already on screen
+    (( TBL_SHOWN )) && printf '\033[%dA\033[J' "$TBL_SHOWN"
+    table_body
+    TBL_SHOWN=$(( 5 + ${#TBL_ROWS[@]} ))
+    return 0
+}
+
+# table_put ROW: the row of the N being measured, as it stands after this rep.
+# Live it replaces the one on screen; redirected it only waits, since a line
+# already printed cannot be taken back.
+table_put() {
+    if (( TBL_PROV )); then TBL_ROWS[${#TBL_ROWS[@]} - 1]=$1; else TBL_ROWS+=("$1"); TBL_PROV=1; fi
+    (( TBL_LIVE )) && table_draw
+    return 0
+}
+
+# table_commit: that N is done, so its row is final and the next table_put
+# starts another. Redirected, this is where the row reaches stderr.
+table_commit() {
+    (( TBL_PROV )) || return 0
+    TBL_PROV=0
+    (( TBL_LIVE )) || printf '%s\n' "${TBL_ROWS[${#TBL_ROWS[@]} - 1]}" >&2
+    return 0
+}
+
+table_add() { table_put "$1"; table_commit; } # a row with no reps to watch
+
+# table_finish: the block with its note. Live it is already there and only the
+# note is new, so it is redrawn; redirected, this is the only time it prints.
+table_finish() {
+    if (( TBL_LIVE )); then table_draw; else table_body; fi
+    (( ${#TBL_SAID[@]} )) && printf '%s\n' "${TBL_SAID[@]}" >&2
+    return 0
+}
