@@ -43,9 +43,11 @@ primesieve --version
 ## Install primecount
 
 `make test` takes any primecount as the reference for pi(N). `make benchmark-count` compares times,
-so it needs the latest release (v9.1): distribution packages lag far behind (Debian 12 ships 7.6),
-and an old primecount makes `count` look faster than it is. primecount carries its own copy of
-libprimesieve and builds it as a static library, so only the binary gets installed.
+so it needs the latest release (v9.1): distribution packages lag far behind (Debian 12 ships 7.6,
+Debian 13 7.16, Ubuntu 26.04 8.1), and an old primecount makes `count` look faster than it is --
+9.1 is about twice the speed of 7.16 (1e16 in 0.299 s against 0.573 s on the same box).
+primecount carries its own copy of libprimesieve and builds it as a static library, so only the
+binary gets installed.
 
 Linux or WSL, in bash:
 
@@ -59,6 +61,21 @@ hash -r && primecount --version
 
 `/usr/local/bin` comes before `/usr/bin` on `PATH`, so it takes over from a distribution's
 `primecount-bin` without removing it: `command -v primecount` should print `/usr/local/bin/primecount`.
+
+With `cmake` 4.x (Ubuntu 26.04 and later) the configure step needs
+`-DCMAKE_POLICY_VERSION_MINIMUM=3.5` as well, or it refuses the project's minimum.
+
+**Without root.** Where there is no sudo, drop the `sudo install` line and put the binary in the
+home directory instead, which is what the fleet's laptops do (`~/ps130/bin` holds primesieve 13.0
+the same way):
+
+```sh
+mkdir -p ~/pc91/bin && install -m755 /tmp/primecount/build/primecount ~/pc91/bin/primecount
+```
+
+Then prepend it in whatever runs the round, so the benchmark pairs against 9.1 and not against the
+distribution's copy: `export PATH=$HOME/pc91/bin:$PATH`. Each table's header prints the version it
+measured, so check that line says 9.1 before trusting a count table.
 
 Windows, in PowerShell, with MSYS2 installed as the README shows: MSYS2's bash builds the same tag in
 its UCRT64 environment, linked statically so the `.exe` runs without MSYS2's DLLs, over the

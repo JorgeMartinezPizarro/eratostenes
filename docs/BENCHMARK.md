@@ -1,6 +1,6 @@
 # Benchmarks
 
-`eratostenes` against [primesieve](https://github.com/kimwalisch/primesieve) and `count` against [primecount](https://github.com/kimwalisch/primecount), one section per machine, newest CPU first: the sieve table (`make benchmark`, every prime up to N, counted), the tails table (`make benchmark-tails`, the last 1e11 numbers below each N) and the count table (`make benchmark-count`, pi(N) by Gourdon's method, which never enumerates the primes). Both programs of a pair get the same thread count. Ratio = ours / theirs: below 1 means ours is faster. Each time is the mean of REPS interleaved pairs (ours, theirs, ours, ...). The count table carries each program's peak resident memory as well, because for counting past 1e25 the memory per node is what binds, not the cores. On Linux that is the kernel's own high-water mark; on Windows only the working set can be read, sampled as the run goes, so those figures are low, and not evenly: against the same N measured exactly on Linux, ours comes out about 6% under and primecount's 20 to 26%, because sampling misses a brief peak more easily than a sustained one. A long-held peak is read exactly: the tails row at 1e18 gives 7.45 GiB on both the 255HX (sampled) and the i5-13500 (exact), two machines of 20 threads. A Windows machine's RAM ratio therefore reads worse for us than it is in the count table, and the exact comparison is the one on Linux. A run too short to sample says `?`.
+`eratostenes` against [primesieve](https://github.com/kimwalisch/primesieve) and `count` against [primecount](https://github.com/kimwalisch/primecount), one section per machine, newest CPU first: the sieve table (`make benchmark`, every prime up to N, counted), the tails table (`make benchmark-tails`, the last 1e11 numbers below each N) and the count table (`make benchmark-count`, pi(N) by Gourdon's method, which never enumerates the primes). Both programs of a pair get the same thread count. Ratio = ours / theirs: below 1 means ours is faster. Each time is the mean of REPS interleaved pairs (ours, theirs, ours, ...). Every table carries each program's peak resident memory as well, because for counting past 1e25 the memory per node is what binds, not the cores. On Linux that is the kernel's own high-water mark; on Windows only the working set can be read, sampled as the run goes, so those figures are low, and not evenly: against the same N on a Linux machine of the same thread count, measured exactly, ours comes out 5 to 6% under and primecount's 14 to 20% (the 255HX against the i5-13500 at 20 threads, the i5-11400F against the i5-1235U at 12), because sampling misses a brief peak more easily than a sustained one. The thread count has to match: primecount's peak grows with it and ours barely does. A long-held peak is read exactly: the tails row at 1e18 gives 7.45 GiB on both the 255HX (sampled) and the i5-13500 (exact), two machines of 20 threads. A Windows machine's RAM ratio therefore reads worse for us than it is, and the exact comparison is the one on Linux. A run too short to sample says `?`.
 
 ## Intel Core Ultra 7 255HX
 
@@ -98,33 +98,41 @@ Intel Core i5-1235U (Alder Lake, 2022), 8 GB. 12 threads (2 per core); L1d 352 K
 | 1e17 | 11.822s | 14.928s | 0.79x | 1.59 GiB | 1.57 GiB | 1.02x |
 | 1e18 | 15.001s | 19.543s | 0.77x | 4.28 GiB | 4.69 GiB | 0.91x |
 
+| N | count | primecount | ratio | count RAM | primecount RAM | RAM ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| 1e17 | 1.289s | 1.358s | 0.95x | 63.8 MiB | 76.5 MiB | 0.83x |
+| 1e18 | 5.381s | 5.711s | 0.94x | 118.3 MiB | 146.2 MiB | 0.81x |
+| 1e19 | 21.223s | 23.058s | 0.92x | 271.7 MiB | 223.6 MiB | 1.22x |
+| 1e20 | 86.361s | 89.504s | 0.96x | 504.2 MiB | 472.1 MiB | 1.07x |
+| 1e21 | 354.151s | 351.197s | 1.01x | 1.16 GiB | 1.11 GiB | 1.04x |
+
 ## Intel Core i5-11400F
 
 Intel Core i5-11400F (Rocket Lake, 2021), 32 GB. 12 threads (2 per core); L1d 288 KiB (6 instances); L2 3 MiB (6 instances); L3 12 MiB. Windows.
 
-| N | eratostenes | primesieve | ratio |
-|---|---:|---:|---:|
-| 1e10 | 0.120s | 0.178s | 0.67x |
-| 1e11 | 1.492s | 2.079s | 0.72x |
-| 1e12 | 20.295s | 25.695s | 0.79x |
-| 1e13 | 273.163s | 324.982s | 0.84x |
+| N | eratostenes | primesieve | ratio | eratostenes RAM | primesieve RAM | RAM ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| 1e10 | 0.129s | 0.182s | 0.71x | ? | ? | N/A |
+| 1e11 | 1.516s | 2.072s | 0.73x | 22.3 MiB | 16.2 MiB | 1.38x |
+| 1e12 | 19.520s | 24.940s | 0.78x | 29.9 MiB | 24.9 MiB | 1.20x |
+| 1e13 | 257.516s | 309.741s | 0.83x | 66.9 MiB | 36.1 MiB | 1.85x |
 
-| N | eratostenes | primesieve | ratio |
-|---|---:|---:|---:|
-| 1e13 | 2.918s | 3.539s | 0.82x |
-| 1e14 | 3.660s | 4.416s | 0.83x |
-| 1e15 | 4.457s | 5.684s | 0.78x |
-| 1e16 | 5.464s | 6.943s | 0.79x |
-| 1e17 | 6.683s | 8.594s | 0.78x |
-| 1e18 | 9.081s | 10.937s | 0.83x |
+| N | eratostenes | primesieve | ratio | eratostenes RAM | primesieve RAM | RAM ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| 1e13 | 2.980s | 3.556s | 0.84x | 59.1 MiB | 33.9 MiB | 1.75x |
+| 1e14 | 3.745s | 4.622s | 0.81x | 99.9 MiB | 76.1 MiB | 1.31x |
+| 1e15 | 4.684s | 5.832s | 0.80x | 219.9 MiB | 205.7 MiB | 1.07x |
+| 1e16 | 5.811s | 7.344s | 0.79x | 575.6 MiB | 555.6 MiB | 1.04x |
+| 1e17 | 7.011s | 8.889s | 0.79x | 1.60 GiB | 1.57 GiB | 1.02x |
+| 1e18 | 9.139s | 11.599s | 0.79x | 4.66 GiB | 4.70 GiB | 0.99x |
 
 | N | count | primecount | ratio | count RAM | primecount RAM | RAM ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| 1e17 | 0.984s | 1.218s | 0.81x | 50.8 MiB | 34.2 MiB | 1.48x |
-| 1e18 | 3.795s | 4.768s | 0.80x | 110.8 MiB | 70.4 MiB | 1.57x |
-| 1e19 | 15.827s | 19.193s | 0.82x | 267.8 MiB | 162.1 MiB | 1.65x |
-| 1e20 | 57.782s | 74.363s | 0.78x | 716.6 MiB | 401.1 MiB | 1.79x |
-| 1e21 | 226.771s | 289.665s | 0.78x | 1.22 GiB | 1.04 GiB | 1.17x |
+| 1e17 | 0.894s | 1.132s | 0.79x | 50.6 MiB | 30.9 MiB | 1.63x |
+| 1e18 | 3.361s | 4.248s | 0.79x | 110.8 MiB | 64.1 MiB | 1.73x |
+| 1e19 | 13.146s | 17.419s | 0.75x | 263.8 MiB | 163.1 MiB | 1.62x |
+| 1e20 | 51.752s | 66.854s | 0.77x | 479.2 MiB | 404.3 MiB | 1.19x |
+| 1e21 | 211.449s | 262.877s | 0.80x | 1.11 GiB | 1.04 GiB | 1.07x |
 
 ## Intel Core i7-4770HQ
 
@@ -145,6 +153,14 @@ Intel Core i7-4770HQ (Haswell, 2014), 16 GB. 8 threads (2 per core); L1d 128 KiB
 | 1e16 | 14.780s | 17.211s | 0.86x | 391.0 MiB | 371.9 MiB | 1.05x |
 | 1e17 | 17.009s | 19.614s | 0.87x | 1.08 GiB | 1.17 GiB | 0.92x |
 | 1e18 | 20.552s | 23.092s | 0.89x | 3.15 GiB | 3.17 GiB | 0.99x |
+
+| N | count | primecount | ratio | count RAM | primecount RAM | RAM ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| 1e17 | 3.128s | 3.941s | 0.79x | 47.5 MiB | 67.6 MiB | 0.70x |
+| 1e18 | 11.989s | 14.796s | 0.81x | 115.4 MiB | 132.4 MiB | 0.87x |
+| 1e19 | 47.055s | 60.432s | 0.78x | 271.6 MiB | 194.2 MiB | 1.40x |
+| 1e20 | 187.298s | 233.685s | 0.80x | 499.2 MiB | 437.9 MiB | 1.14x |
+| 1e21 | 757.053s | 915.576s | 0.83x | 1.15 GiB | 1.08 GiB | 1.07x |
 
 ## Intel Core i5-3470
 
@@ -193,3 +209,11 @@ Intel Core i7-620M (Arrandale, 2010), 8 GB. 4 threads (2 per core); L1d 64 KiB (
 | 1e16 | 36.748s | 41.433s | 0.89x | 199.8 MiB | 188.6 MiB | 1.06x |
 | 1e17 | 41.816s | 45.371s | 0.92x | 560.0 MiB | 598.3 MiB | 0.94x |
 | 1e18 | 48.791s | 52.298s | 0.93x | 1.59 GiB | 1.59 GiB | 1.00x |
+
+| N | count | primecount | ratio | count RAM | primecount RAM | RAM ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| 1e17 | 9.189s | 9.880s | 0.93x | 44.3 MiB | 48.0 MiB | 0.92x |
+| 1e18 | 34.404s | 37.242s | 0.92x | 113.1 MiB | 97.9 MiB | 1.16x |
+| 1e19 | 134.000s | 151.921s | 0.88x | 268.3 MiB | 175.4 MiB | 1.53x |
+| 1e20 | 528.198s | 592.025s | 0.89x | 494.3 MiB | 401.8 MiB | 1.23x |
+| 1e21 | 2109.534s | 2326.676s | 0.91x | 1.15 GiB | 1.04 GiB | 1.10x |

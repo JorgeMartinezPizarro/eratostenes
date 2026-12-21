@@ -3972,6 +3972,31 @@ MiB predicted against 307 measured (124 against 125 at 1e20). So the list costs 
 did and the time is unchanged, which takes 1e25's peak from the 54.88 GiB measured on the server
 to about 44.4, and 1e30's 4.58 TiB to 3.71 (3.07 with the mod 2310 wheel on top).
 
+### count's peak against primecount, by thread count: ours is flat, theirs grows (measured, 2026-12-20)
+
+The count table now reaches four Linux machines with exact VmHWM and 4, 8, 12 and 20 threads, every
+one at ea286de against primecount 9.1 and at the same alpha, so what each thread costs can be read
+off the rows. Ours hardly moves with the threads; primecount's does.
+
+| N | | 4 (i7-620M) | 8 (i7-4770HQ) | 12 (i5-1235U) | 20 (i5-13500) | 4 -> 20 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1e19 | count | 268.3 MiB | 271.6 MiB | 271.7 MiB | 280.3 MiB | +4.5% |
+| 1e19 | primecount | 175.4 MiB | 194.2 MiB | 223.6 MiB | 280.6 MiB | +60.0% |
+| 1e20 | count | 494.3 MiB | 499.2 MiB | 504.2 MiB | 513.6 MiB | +3.9% |
+| 1e20 | primecount | 401.8 MiB | 437.9 MiB | 472.1 MiB | 538.2 MiB | +33.9% |
+| 1e21 | count | 1.15 GiB | 1.15 GiB | 1.16 GiB | 1.17 GiB | +1.7% |
+| 1e21 | primecount | 1.04 GiB | 1.08 GiB | 1.11 GiB | 1.18 GiB | +13.5% |
+
+So the rows where we read worst -- 1.53x at 1e19 on four threads, 1.23x at 1e20 -- are not a cost of
+ours but an economy of theirs that runs out as the cores arrive. Our peak is set by the mu/lpf table
+and the index windows, both shared by every thread; theirs carries more per thread. The ratio
+crosses in our favour as the threads grow: at 20 it is 1.00x at 1e19 and 0.95x at 1e20. For a node
+with many cores, which is the shape the hunt for pi(1e30) needs, the slope points our way.
+
+Machine and thread count move together in these four rows, so the trend is clean but not an
+isolation. What is isolated is the flat part: our own peak agrees to within 4.5% across four
+machines of four generations, which is what a shared structure sized by N and alpha should do.
+
 ## Open threads
 
 Where the time still goes, and what nothing measured so far has fixed:
