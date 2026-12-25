@@ -250,8 +250,12 @@ table_start() {
         local cols wide
         cols=$(tput cols 2>/dev/null || echo 0)
         wide=$(printf '%s\n%s\n' "$TBL_MACH" "$TBL_HEAD" | awk '{if (length > m) m = length} END {print m + 0}')
-        (( cols > 0 && cols >= wide )) && TBL_LIVE=1
+        if (( cols > 0 && cols >= wide )); then TBL_LIVE=1; fi
     fi
+    # Not the `(( )) && TBL_LIVE=1` one-liner this was: a narrow terminal made
+    # that the function's last command, a false test returned 1, and `set -e`
+    # killed the round right after the warm-up without printing a thing.
+    return 0
 }
 
 table_note() { TBL_NOTE=$1; } # the line above the table, once the clock is known
